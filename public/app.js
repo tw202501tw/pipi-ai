@@ -33,7 +33,7 @@ async function loadPlans() {
   renderPlans(); renderModels();
   if (!plansData.emailConfigured) {
     $('emailNotice').hidden = false;
-    $('emailNotice').textContent = '寄信服務設定中，新帳號註冊暫時停用，驗證碼不會顯示在畫面上。站長完成 Google 寄信設定並寄測試信成功後，註冊就會開放；已經有帳號的人請點上方「登入」用密碼登入。';
+    $('emailNotice').textContent = '寄信服務設定中，新帳號註冊暫時停用，驗證碼不會顯示在畫面上。站長完成寄信設定並寄測試信成功後，註冊就會開放；已經有帳號的人請點上方「登入」用密碼登入。';
     $('regSendCode').disabled = true;
     $('regSendCode').textContent = '寄信服務設定中，註冊暫時停用';
   }
@@ -403,23 +403,60 @@ async function renderAdmin(tab) {
         alert('已儲存，會員方案頁立即更新'); loadPlans();
       };
     } else if (tab === 'email') {
-      const r = await api('/api/admin/settings', null, true);
-      box.innerHTML = `<p>寄信狀態：<b>${r.emailConfigured ? '已設定' : '未設定'}</b>（一般 Gmail 每天最多寄給 100 位收件者）</p>
+      const r = await api('/api/admin/email', null, true);
+      const chRow = c => `<div class="item"><span>${esc(c.name)}：${c.configured ? '已設定' : (c.enabled ? '未設定' : '已停用')}</span><span>今日已寄 ${c.sentToday}／${c.limit}，剩約 ${c.remainingEstimate} 封</span></div>`;
+      box.innerHTML = `<p>寄信狀態：<b>${r.configured ? '已設定' : '未設定'}</b>。驗證碼依序使用 <b>Brevo（免費 300 封/天）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）</b>，前一條失敗或額度滿自動換下一條，三條都設定合計約 900 封/天。</p>
+        ${r.channels.map(chRow).join('')}
+        <h3>1. Brevo（免費 300 封/天，不需網域）</h3>
         <ol style="line-height:2">
-          <li>到 <a href="https://script.google.com" target="_blank" rel="noopener" style="color:#ffb066">Google Apps Script</a> 新增專案</li>
-          <li>把專案裡的 gas/Code.gs 內容整段貼上</li>
-          <li>左邊齒輪「專案設定」→「指令碼屬性」新增屬性 PIPI_EMAIL_SECRET，值填你環境變數 GAS_SHARED_SECRET 的同一組密鑰</li>
-          <li>右上角「部署」→「新增部署作業」→ 類型選「網頁應用程式」，執行身分選「我」，誰可以存取選「任何人」</li>
-          <li>授權後複製結尾 /exec 的網址，設為環境變數 GAS_WEBHOOK_URL，重新啟動伺服器</li>
-          <li>回來這裡寄測試信，成功後註冊與驗證碼登入自動開放</li>
+          <li>到 <a href="https://www.brevo.com" target="_blank" rel="noopener" style="color:#ffb066">brevo.com</a> 免費註冊（新帳號需等審核通過才能寄信）</li>
+          <li>左邊 Settings → Senders, domains, IPs → Senders → Add a sender，填寄件 email，到該信箱點驗證連結</li>
+          <li>右上角帳號 → SMTP &amp; API → API Keys → Generate a new API key，複製金鑰貼到下面</li>
+          <li>注意：用 Gmail 當寄件人時，收件人看到的寄件地址會被改成 @brevosend.com，信件底部有 Brevo 標誌，這是免費版的正常現象</li>
         </ol>
+        <label><input type="checkbox" id="brevoEnabled" style="width:auto" ${r.brevo.enabled ? 'checked' : ''}> 啟用 Brevo</label>
+        <label>寄件 email（已在 Brevo 驗證的）<input id="brevoSender" value="${esc(r.brevo.senderEmail)}"></label>
+        <label>寄件顯示名稱<input id="brevoName" value="${esc(r.brevo.senderName)}"></label>
+        <label>Brevo API 金鑰<input id="brevoKey" type="password" placeholder="${r.brevo.hasApiKey ? '已設定，留空不改' : ''}"></label>
+        <h3>2. Gmail SMTP（免費約 500 封/天）</h3>
+        <ol style="line-height:2">
+          <li>Gmail 帳號先開啟「兩步驟驗證」（Google 帳戶 → 安全性）</li>
+          <li>Google 帳戶 → 安全性 → 應用程式密碼，新增一組（名稱填 PIPI AI），複製 16 碼貼到下面，絕對不要外流</li>
+          <li>寄件人會顯示你的 Gmail。有些主機（雲端平台）會封鎖 SMTP 連接埠，測試失敗可改用 587 或只用 Brevo／GAS</li>
+        </ol>
+        <label><input type="checkbox" id="gmailEnabled" style="width:auto" ${r.gmail.enabled ? 'checked' : ''}> 啟用 Gmail SMTP</label>
+        <label>Gmail 帳號<input id="gmailUser" value="${esc(r.gmail.user)}"></label>
+        <label>寄件顯示名稱<input id="gmailName" value="${esc(r.gmail.senderName)}"></label>
+        <label>連接埠<select id="gmailPort"><option value="465" ${r.gmail.port === 465 ? 'selected' : ''}>465（SSL）</option><option value="587" ${r.gmail.port === 587 ? 'selected' : ''}>587（STARTTLS）</option></select></label>
+        <label>應用程式密碼<input id="gmailPw" type="password" placeholder="${r.gmail.hasAppPassword ? '已設定，留空不改' : ''}"></label>
+        <h3>3. Google Apps Script（免費 100 封/天）</h3>
+        <ol style="line-height:2">
+          <li>到 <a href="https://script.google.com" target="_blank" rel="noopener" style="color:#ffb066">Google Apps Script</a> 新增專案，把專案裡的 gas/Code.gs 整段貼上</li>
+          <li>左邊齒輪「專案設定」→「指令碼屬性」新增 PIPI_EMAIL_SECRET，值填一組長隨機密鑰（與下面共用密鑰相同）</li>
+          <li>「部署」→「新增部署作業」→「網頁應用程式」：執行身分「我」、誰可以存取「任何人」，授權後複製結尾 /exec 的網址貼到下面</li>
+        </ol>
+        <label><input type="checkbox" id="gasEnabled" style="width:auto" ${r.gas.enabled ? 'checked' : ''}> 啟用 Google Apps Script</label>
+        <label>GAS 部署網址（/exec）<input id="gasUrl" value="${esc(r.gas.webhookUrl)}"></label>
+        <label>共用密鑰<input id="gasSecret" type="password" placeholder="${r.gas.hasSharedSecret ? '已設定，留空不改' : ''}"></label>
+        <button class="primary" id="emailSave">儲存寄信設定</button>
+        <p class="hint">金鑰與密碼只存在伺服器，畫面不會顯示明文；也可以改用環境變數（見 README）。</p>
+        <h3>寄測試信</h3>
         <label>測試信收件 email<input id="testEmail" type="email"></label>
+        <label>測試通道<select id="testChannel"><option value="">自動（依順序）</option><option value="brevo">Brevo</option><option value="gmail">Gmail SMTP</option><option value="gas">Google Apps Script</option></select></label>
         <button class="primary" id="sendTest">寄送測試信</button><p class="error" id="testResult"></p>`;
+      $('emailSave').onclick = async () => {
+        await api('/api/admin/email/update', {
+          brevo: { enabled: $('brevoEnabled').checked, senderEmail: $('brevoSender').value, senderName: $('brevoName').value, apiKey: $('brevoKey').value },
+          gmail: { enabled: $('gmailEnabled').checked, user: $('gmailUser').value, senderName: $('gmailName').value, port: Number($('gmailPort').value), appPassword: $('gmailPw').value },
+          gas: { enabled: $('gasEnabled').checked, webhookUrl: $('gasUrl').value, sharedSecret: $('gasSecret').value },
+        }, true);
+        alert('寄信設定已儲存'); renderAdmin('email');
+      };
       $('sendTest').onclick = async () => {
         try {
-          const r2 = await api('/api/admin/email/test', { to: $('testEmail').value }, true);
+          const r2 = await api('/api/admin/email/test', { to: $('testEmail').value, channel: $('testChannel').value || undefined }, true);
           $('testResult').style.color = '#9fe08a';
-          $('testResult').textContent = '測試信已寄出' + (r2.remainingQuota !== undefined ? '，今日剩餘額度約 ' + r2.remainingQuota + ' 封' : '') + '，請去信箱確認。';
+          $('testResult').textContent = '測試信已用 ' + r2.channelName + ' 寄出，請去信箱確認。';
         } catch (e) { $('testResult').style.color = ''; $('testResult').textContent = e.message; }
       };
     } else if (tab === 'payment') {

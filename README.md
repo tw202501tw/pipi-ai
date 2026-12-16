@@ -42,8 +42,10 @@ npm start
 | `AI_API_KEY` | AI 服務的 API 金鑰（OpenAI 相容） |
 | `AI_BASE_URL` | AI API 位址（預設 `https://api.openai.com/v1`） |
 | `MODEL_LITE` / `MODEL_CODER` / `MODEL_PRO` / `MODEL_ULTRA` | 四個 PIPI 模型對應的實際模型名稱 |
-| `GAS_WEBHOOK_URL` | Google Apps Script 寄信程式部署後的 /exec 網址 |
-| `GAS_SHARED_SECRET` | 寄信共用密鑰（要跟 Apps Script 指令碼屬性 `PIPI_EMAIL_SECRET` 一模一樣） |
+| `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` | Brevo 寄信（免費 300 封/天）；寄件 email 需先在 Brevo 驗證 |
+| `GMAIL_SMTP_USER` / `GMAIL_APP_PASSWORD` / `GMAIL_SMTP_PORT` | Gmail SMTP 寄信（約 500 封/天）；應用程式密碼需先開兩步驟驗證，port 465 或 587 |
+| `GAS_WEBHOOK_URL` | Google Apps Script 寄信程式部署後的 /exec 網址（100 封/天） |
+| `GAS_SHARED_SECRET` | GAS 共用密鑰（要跟 Apps Script 指令碼屬性 `PIPI_EMAIL_SECRET` 一模一樣） |
 
 **絕對不要把真正的密鑰寫進程式碼或 commit 到 GitHub**，只放在主機平台的環境變數設定裡。
 
@@ -54,17 +56,37 @@ npm start
 3. 輸入總管理員帳號、啟用碼，並設定你的總管理員密碼（只存雜湊）。
 4. 之後登入後台用帳號 + 密碼即可；啟用碼用過一次就失效，建議從環境變數移除。
 
-## 寄信設定（免費 Google 寄信）
+## 寄信設定（驗證碼免費額度疊加，合計約 900 封/天）
 
-驗證碼用你自己的 Gmail 寄出（顯示名稱 PIPI AI），免費，一般 Gmail 每天最多寄給 100 位收件者。額度不夠時可改 Google Workspace（每天 1,500 封）或買網域接 Brevo/Resend 等寄信服務。
+驗證碼有三條免費通道，依序使用 **Brevo（300 封/天）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）**：前一條失敗或今日額度滿，自動換下一條寄，所以三條都設定時每天合計約 900 封。只設定其中一條也可以用。設定方式二選一：總管理員後台「寄信設定」填寫（金鑰只存伺服器、畫面遮罩、後台會顯示今日各通道已寄／剩餘估計，也可逐通道寄測試信），或用環境變數（見上方表格）。未設定任何通道時，新帳號註冊與驗證碼登入停用並顯示說明（既有帳號仍可用密碼登入）。
+
+### 通道比較
+
+| 通道 | 免費額度 | 需要網域 | 寄件人顯示 | 注意 |
+| --- | --- | --- | --- | --- |
+| Brevo | 300 封/天 | 不用，驗證單一寄件 email | Gmail 寄件人會被改成 @brevosend.com，信底有 Brevo 標誌 | 新帳號需等審核通過才能寄 |
+| Gmail SMTP | 約 500 封/天 | 不用 | 你的 Gmail（顯示名稱 PIPI AI） | 需兩步驟驗證＋應用程式密碼；部分雲端主機會封鎖 SMTP 連接埠 |
+| Google Apps Script | 100 封/天 | 不用 | 你的 Gmail（顯示名稱 PIPI AI） | 一般 Gmail 額度固定 100，Workspace 才有 1,500 |
+
+### Brevo 設定步驟（免費 300 封/天）
+
+1. 到 [brevo.com](https://www.brevo.com) 免費註冊，等帳號審核通過（新帳號審核前不能寄信）。
+2. 左邊 Settings → Senders, domains, IPs → Senders → Add a sender，填寄件 email 與名稱 PIPI AI，到該信箱點驗證連結完成驗證。
+3. 右上角帳號選單 → SMTP & API → API Keys → Generate a new API key，複製金鑰。
+4. 到總管理員後台「寄信設定」填寄件 email、顯示名稱與 API 金鑰（或設環境變數 `BREVO_API_KEY`、`BREVO_SENDER_EMAIL`），按儲存，再用 Brevo 通道寄測試信確認。
+
+### Gmail SMTP 設定步驟（免費約 500 封/天）
+
+1. Google 帳戶 → 安全性，先開啟「兩步驟驗證」。
+2. Google 帳戶 → 安全性 → 應用程式密碼，新增一組（名稱填 PIPI AI），複製 16 碼。**應用程式密碼等同寄信權限，絕對不要外流或 commit 到 GitHub。**
+3. 到後台「寄信設定」填 Gmail 帳號、應用程式密碼、連接埠（465 SSL 或 587 STARTTLS），儲存後寄測試信。若主機封鎖 SMTP（連不上 smtp.gmail.com），改試另一個 port，或只用 Brevo／GAS。
+
+### Google Apps Script 設定步驟（免費 100 封/天）
 
 1. 到 [Google Apps Script](https://script.google.com) 新增專案，把 `gas/Code.gs` 整段貼上。
 2. 左邊齒輪「專案設定」→「指令碼屬性」新增 `PIPI_EMAIL_SECRET`，值填一組長隨機密鑰。
 3. 「部署」→「新增部署作業」→「網頁應用程式」：執行身分選「我」，誰可以存取選「任何人」，完成授權。
-4. 複製 /exec 網址設為 `GAS_WEBHOOK_URL`，同一組密鑰設為 `GAS_SHARED_SECRET`，重新啟動伺服器。
-5. 到總管理員後台「寄信設定」寄測試信，成功後註冊與驗證碼登入自動開放。
-
-未設定寄信時，新帳號註冊與驗證碼登入會停用並顯示說明（既有帳號仍可用密碼登入）。
+4. 複製 /exec 網址與同一組密鑰填到後台「寄信設定」（或環境變數 `GAS_WEBHOOK_URL`、`GAS_SHARED_SECRET`），寄測試信確認。
 
 ## 部署
 
@@ -91,7 +113,7 @@ npm start
 
 - 資料存在 `data/db.json`（已在 `.gitignore` 排除，不會上 GitHub）。適合小規模/測試；**正式上線建議換成資料庫**（PostgreSQL/MySQL/SQLite），並定期備份。
 - 付款：已接藍新 NewebPay 與綠界 ECPay 定期定額（見下方金流章節）；未在後台啟用金流前，試用結束或效期到期選「要會員」只會記錄待付款選擇，不會扣款。
-- 寄信額度：免費 Gmail 每天 100 位收件者；寄件人會顯示站長的 Gmail。
+- 寄信額度：三通道疊加約 900 封/天（Brevo 300＋Gmail SMTP 約 500＋GAS 100），額度以台北時間每日重置估計；實際額度以各服務為準，Brevo 新帳號需審核、Gmail SMTP 可能被主機封鎖。
 - AI 回答品質與費用取決於你接的 AI 服務與模型；點數扣點只是站內計量，跟 AI 服務的實際計費無關。
 - 密碼與驗證碼都雜湊儲存、session 有過期、基本 rate limit、登入失敗統一訊息不洩漏帳號是否存在；但公開上線前仍建議加 HTTPS、備份與更完整的監控。
 
@@ -100,8 +122,10 @@ npm start
 ```
 server.js          後端（API、點數、會員、後台，零依賴）
 payment.js         藍新/綠界金流（定期定額、callback 驗簽、取消、退款）
+email.js           寄驗證碼三通道（Brevo／Gmail SMTP／GAS，自動 fallback）
 docs/payment-inquiry.md  詢問兩家金流客服的文字範本
 test/payment.test.js     金流簽章/加解密測試（node --test）
+test/email.test.js       寄信通道優先序/fallback/額度測試（mock）
 public/            前端單頁（index.html / style.css / app.js）
 gas/Code.gs        Google Apps Script 寄信程式
 data/db.json       資料檔（執行後自動建立，不進 Git）
