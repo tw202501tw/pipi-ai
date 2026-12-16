@@ -8,6 +8,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const pay = require('./payment');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -38,6 +39,13 @@ function defaultSettings() {
     officialCode: 'PIPI-OFFICIAL',
     officialCodeLimit: 100,
     officialCodeUsed: 0,
+    payment: { // gateway config; keys stay server-side, never returned to frontend
+      provider: 'none', // 'none' | 'newebpay' | 'ecpay'
+      env: 'test',      // 'test' | 'production'
+      publicBaseUrl: '', // e.g. https://pipi.example.com (for callbacks)
+      newebpay: { merchantId: '', hashKey: '', hashIv: '' },
+      ecpay: { merchantId: '', hashKey: '', hashIv: '' },
+    },
     rewards: { // free-points tasks (extra points, never expire)
       checkin: 500,            // daily check-in
       checkinStreakBonus: 2000, // extra on every 7th consecutive day
@@ -52,7 +60,7 @@ function defaultSettings() {
 function defaultDb() {
   return {
     settings: defaultSettings(),
-    users: [], conversations: [], pointTransactions: [], referrals: [],
+    users: [], conversations: [], pointTransactions: [], referrals: [], paymentOrders: [],
     codes: [], adminLogs: [],
     admin: { passwordHash: null },
     sessionSecret: crypto.randomBytes(32).toString('hex'),
@@ -69,6 +77,8 @@ function loadDb() {
   for (const k of Object.keys(d)) if (db[k] === undefined) db[k] = d[k];
   db.settings = Object.assign(defaultSettings(), db.settings || {});
   db.settings.rewards = Object.assign(defaultSettings().rewards, db.settings.rewards || {});
+  db.settings.payment = Object.assign(defaultSettings().payment, db.settings.payment || {});
+  for (const g of ['newebpay', 'ecpay']) db.settings.payment[g] = Object.assign({ merchantId: '', hashKey: '', hashIv: '' }, db.settings.payment[g] || {});
   saveDb();
 }
 let saveTimer = null;
@@ -348,6 +358,125 @@ async function callAI(modelKey, user, history) {
   return text;
 }
 
+
+/* ---------- payments (NewebPay / ECPay) ---------- */
+function paymentCfg() {
+  const p = db.settings.payment;
+  const envCfg = {
+    newebpay: { merchantId: process.env.NEWEBPAY_MERCHANT_ID, hashKey: process.env.NEWEBPAY_HASH_KEY, hashIv: process.env.NEWEBPAY_HASH_IV },
+    ecpay: { merchantId: process.env.ECPAY_MERCHANT_ID, hashKey: process.env.ECPAY_HASH_KEY, hashIv: process.env.ECPAY_HASH_IV },
+  };
+  const merged = {};
+  for (const g of ['newebpay', 'ecpay']) {
+    merged[g] = { ...p[g] };
+    for (const k of ['merchantId', 'hashKey', 'hashIv']) if (envCfg[g][k]) merged[g][k] = envCfg[g][k];
+  }
+  return { provider: p.provider, env: p.env, publicBaseUrl: (process.env.PUBLIC_BASE_URL || p.publicBaseUrl || '').replace(/\/$/, ''), ...merged };
+}
+function paymentConfigured() {
+  const c = paymentCfg();
+  if (c.provider !== 'newebpay' && c.provider !== 'ecpay') return false;
+  const g = c[c.provider];
+  return !!(g.merchantId && g.hashKey && g.hashIv && c.publicBaseUrl);
+}
+function orderNoGen() { return 'PIPI' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase(); }
+function addPeriod(date, billing) { const d = new Date(date); if (billing === 'yearly') d.setFullYear(d.getFullYear() + 1); else d.setMonth(d.getMonth() + 1); return d; }
+function activatePaid(user, order) {
+  const now = new Date();
+  const prevEnd = user.subscription && user.subscription.endsAt ? new Date(user.subscription.endsAt) : null;
+  const base = prevEnd && prevEnd > now ? prevEnd : now;
+  const ends = addPeriod(base, order.billing);
+  const oldPlan = planOf(user.tier), newPlan = planOf(order.tier);
+  user.tier = order.tier; user.tierSource = 'paid'; user.adminTerm = null; user.pendingExpiryPrompt = false;
+  user.subscription = { status: 'paid', tier: order.tier, billing: order.billing, startedAt: (user.subscription && user.subscription.startedAt) || now.toISOString(), endsAt: ends.toISOString(), autoRenew: true, amount: order.amount, provider: order.provider, orderNo: order.orderNo, paymentStatus: 'ok' };
+  if (newPlan.monthlyPoints === null) user.monthlyPoints = null;
+  else if (oldPlan.monthlyPoints !== null && newPlan.monthlyPoints > oldPlan.monthlyPoints) {
+    const diff = newPlan.monthlyPoints - oldPlan.monthlyPoints;
+    user.monthlyPoints = (user.monthlyPoints || 0) + diff;
+    logPoints(user, diff, 'tier_upgrade', '付費升級' + TIERS[order.tier] + '補每月點數差額');
+  }
+}
+function recordCharge(order, chargeKey, amount, ok, detail) {
+  if (order.charges.some(c => c.key === chargeKey)) return false; // idempotent
+  order.charges.push({ key: chargeKey, amount, ok, detail: detail || '', at: new Date().toISOString() });
+  order.lastChargeAt = new Date().toISOString();
+  return true;
+}
+function createCheckout(user, tier, billing, trialBind) {
+  const c = paymentCfg();
+  const plan = planOf(tier);
+  const amount = billing === 'yearly' ? Math.round(plan.price * 12 * 0.8) : plan.price;
+  const order = {
+    id: uid(), orderNo: orderNoGen(), userId: user.id, nickname: user.nickname,
+    tier, billing, amount, provider: c.provider, env: c.env,
+    status: 'pending', trialBind: !!trialBind, periodNo: null, tradeNo: null,
+    charges: [], createdAt: new Date().toISOString(),
+  };
+  db.paymentOrders.unshift(order);
+  const desc = 'PIPI AI ' + TIERS[tier] + '會員' + (billing === 'yearly' ? '年繳' : '月繳');
+  let form;
+  if (c.provider === 'newebpay') {
+    const trialEnd = addPeriod(new Date(), 'monthly');
+    form = pay.newebpayPeriodForm(c.newebpay, c.env, {
+      orderNo: order.orderNo, desc, amount, billing, email: user.email,
+      // trial: PeriodStartType=3 binds card without charging; first charge on trial-end day.
+      startType: trialBind ? 3 : 2,
+      periodPointMonthly: trialBind ? String(trialEnd.getDate()).padStart(2, '0') : String(new Date().getDate()).padStart(2, '0'),
+      periodPointYearly: String(trialEnd.getMonth() + 1).padStart(2, '0') + String(trialEnd.getDate()).padStart(2, '0'),
+      notifyUrl: c.publicBaseUrl + '/api/payment/newebpay/notify',
+      returnUrl: c.publicBaseUrl + '/',
+    });
+  } else {
+    // ECPay period orders authorize the first period immediately, so trial users
+    // bind at trial end instead (handled by caller); here it is a paid start.
+    form = pay.ecpayPeriodForm(c.ecpay, c.env, {
+      orderNo: order.orderNo, desc, amount, billing,
+      notifyUrl: c.publicBaseUrl + '/api/payment/ecpay/notify',
+      periodNotifyUrl: c.publicBaseUrl + '/api/payment/ecpay/period-notify',
+      returnUrl: c.publicBaseUrl + '/',
+    });
+  }
+  saveDbNow();
+  return { order, form };
+}
+async function cancelMandate(user) {
+  const order = db.paymentOrders.find(o => o.userId === user.id && ['active', 'trial_bind'].includes(o.status));
+  if (!order) return { ok: true, note: 'no_mandate' };
+  const c = paymentCfg();
+  try {
+    let r;
+    if (order.provider === 'newebpay') {
+      if (!order.periodNo) return { ok: false, note: 'missing_period_no' };
+      r = await pay.newebpayAlterStatus(c.newebpay, order.env, order.orderNo, order.periodNo, 'terminate');
+      if (r.Status !== 'SUCCESS') return { ok: false, note: r.Status + ':' + (r.Message || '') };
+    } else {
+      r = await pay.ecpayCancelPeriod(c.ecpay, order.env, order.orderNo);
+      if (String(r.RtnCode) !== '1') return { ok: false, note: r.RtnCode + ':' + (r.RtnMsg || '') };
+    }
+    order.status = 'cancelled';
+    return { ok: true, note: 'terminated' };
+  } catch (e) { return { ok: false, note: 'gateway_error' }; }
+}
+async function refundLastCharge(user, amount) {
+  const order = db.paymentOrders.find(o => o.userId === user.id && o.charges.some(ch => ch.ok && !ch.refunded));
+  if (!order || amount <= 0) return { ok: false, note: 'manual' };
+  const charge = order.charges.find(ch => ch.ok && !ch.refunded);
+  const c = paymentCfg();
+  try {
+    let r;
+    if (order.provider === 'newebpay') {
+      r = await pay.newebpayRefund(c.newebpay, order.env, order.orderNo, amount);
+      if (r.Status !== 'SUCCESS') return { ok: false, note: 'gateway:' + r.Status };
+    } else {
+      if (!order.tradeNo) return { ok: false, note: 'manual' };
+      r = await pay.ecpayRefund(c.ecpay, order.env, order.orderNo, order.tradeNo, amount);
+      if (String(r.RtnCode) !== '1') return { ok: false, note: 'gateway:' + r.RtnCode };
+    }
+    charge.refunded = true; charge.refundAmount = amount;
+    return { ok: true, note: 'refunded' };
+  } catch { return { ok: false, note: 'gateway_error' }; }
+}
+
 /* ---------- HTTP plumbing ---------- */
 const rateMap = new Map();
 function rateLimited(ip, bucket, limit, windowMs) {
@@ -367,7 +496,11 @@ function readBody(req) {
     req.on('data', c => { size += c.length; if (size > 1024 * 1024) { reject(new Error('TOO_LARGE')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('BAD_JSON')); }
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if ((req.headers['content-type'] || '').includes('application/x-www-form-urlencoded')) {
+        const out = {}; for (const [k, v] of new URLSearchParams(raw)) out[k] = v; return resolve(out);
+      }
+      try { resolve(JSON.parse(raw)); } catch { reject(new Error('BAD_JSON')); }
     });
     req.on('error', reject);
   });
@@ -397,6 +530,8 @@ function plansPayload() {
     })),
     emailConfigured: emailConfigured(),
     aiConfigured: aiConfigured(),
+    paymentConfigured: paymentConfigured(),
+    paymentProvider: paymentCfg().provider,
     referralReward: db.settings.referralReward,
     referralCap: db.settings.referralCap,
     rewards: db.settings.rewards,
@@ -639,7 +774,7 @@ async function handleApi(req, res, url) {
     const tier = Number(body.tier);
     const billing = body.billing === 'yearly' ? 'yearly' : 'monthly';
     if (!Number.isInteger(tier) || tier < 1 || tier > 4) return sendJson(res, 400, { ok: false, error: '請選擇付費方案。' });
-    if (user.trialUsed) return sendJson(res, 400, { ok: false, error: '免費試用每帳號只能使用一次。付款功能尚未開放，無法直接訂閱。' });
+    if (user.trialUsed) return sendJson(res, 400, { ok: false, error: paymentConfigured() ? '免費試用每帳號只能使用一次，請改用付費訂閱。' : '免費試用每帳號只能使用一次。付款功能尚未開放，無法直接訂閱。' });
     if (user.subscription && user.subscription.status === 'trial') return sendJson(res, 400, { ok: false, error: '你已經在免費試用中。' });
     const now = new Date();
     const ends = new Date(now); ends.setMonth(ends.getMonth() + 1);
@@ -654,12 +789,48 @@ async function handleApi(req, res, url) {
       logPoints(user, diff, 'tier_upgrade', '升級' + TIERS[tier] + '補每月點數差額');
     }
     adminLog('subscription', user.nickname + ' 開始' + TIERS[tier] + '免費試用（' + (billing === 'yearly' ? '年繳' : '月繳') + '）');
+    let checkout = null;
+    if (paymentConfigured() && paymentCfg().provider === 'newebpay') {
+      // Bind card now (no charge during trial); first charge after trial ends.
+      checkout = createCheckout(user, tier, billing, true);
+      user.subscription.orderNo = checkout.order.orderNo;
+      user.subscription.provider = 'newebpay';
+    } else if (paymentConfigured()) {
+      user.subscription.bindAtTrialEnd = true; // ECPay charges first period immediately
+    }
     saveDbNow();
-    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+    return sendJson(res, 200, { ok: true, user: publicUser(user), checkoutForm: checkout ? checkout.form : null,
+      message: checkout ? '試用已開始，請完成綁卡（試用期間不扣款，試用結束後才開始扣款）。'
+        : (paymentConfigured() ? '試用已開始。試用結束時會請你完成付款綁定，之後才扣款。' : '試用已開始。付款功能尚未開放，試用結束不會自動扣款。') });
+  }
+
+  if (route === '/api/subscribe/checkout') {
+    const user = needUser(); if (!user) return;
+    checkExpiry(user);
+    const tier = Number(body.tier);
+    const billing = body.billing === 'yearly' ? 'yearly' : 'monthly';
+    if (!Number.isInteger(tier) || tier < 1 || tier > 4) return sendJson(res, 400, { ok: false, error: '請選擇付費方案。' });
+    if (!paymentConfigured()) {
+      user.pendingPaymentTier = tier;
+      adminLog('subscription', user.nickname + ' 想訂閱' + TIERS[tier] + '，金流未設定，記錄待付款');
+      saveDbNow();
+      return sendJson(res, 200, { ok: true, pending: true, user: publicUser(user), message: '付款功能尚未開放，已記錄你的選擇，開放後即可完成付款。' });
+    }
+    const { order, form } = createCheckout(user, tier, billing, false);
+    adminLog('payment', user.nickname + ' 建立' + TIERS[tier] + '訂閱訂單 ' + order.orderNo + '（' + order.provider + '，NT$' + order.amount + '）');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, checkoutForm: form, orderNo: order.orderNo });
   }
   if (route === '/api/subscribe/cancel-renewal' || route === '/api/subscribe/resume-renewal') {
     const user = needUser(); if (!user) return;
     if (!user.subscription) return sendJson(res, 400, { ok: false, error: '目前沒有訂閱。' });
+    if (route.endsWith('cancel-renewal')) {
+      const r = await cancelMandate(user);
+      user.subscription.mandateCancel = r.ok ? 'done' : 'failed:' + r.note;
+      adminLog('payment', user.nickname + ' 取消自動續訂，金流委託終止：' + (r.ok ? '成功' : '失敗（' + r.note + '，需人工確認）'));
+    } else if (user.subscription.mandateCancel === 'done') {
+      return sendJson(res, 400, { ok: false, error: '定期定額委託已終止，無法恢復，請重新訂閱綁卡。' });
+    }
     user.subscription.autoRenew = route.endsWith('resume-renewal');
     adminLog('subscription', user.nickname + (user.subscription.autoRenew ? ' 恢復自動續訂' : ' 取消自動續訂（權益保留到 ' + user.subscription.endsAt + '）'));
     saveDbNow();
@@ -669,14 +840,79 @@ async function handleApi(req, res, url) {
     const user = needUser(); if (!user) return;
     if (body.wantMembership) {
       const tier = Number(body.tier);
-      adminLog('subscription', user.nickname + ' 效期到期後選擇繼續會員（方案：' + (TIERS[tier] || '未選') + '），待付款（付款功能尚未開放）');
       user.pendingPaymentTier = Number.isInteger(tier) ? tier : null;
+      if (paymentConfigured() && Number.isInteger(tier) && tier >= 1) {
+        const { order, form } = createCheckout(user, tier, body.billing === 'yearly' ? 'yearly' : 'monthly', false);
+        user.pendingExpiryPrompt = false; saveDbNow();
+        return sendJson(res, 200, { ok: true, user: publicUser(user), checkoutForm: form, message: '請完成付款，成功後會員立即開通。' });
+      }
+      adminLog('subscription', user.nickname + ' 效期到期後選擇繼續會員（方案：' + (TIERS[tier] || '未選') + '），待付款（付款功能尚未開放）');
     } else {
       adminLog('subscription', user.nickname + ' 效期到期後選擇不要會員，維持普通會員');
     }
     user.pendingExpiryPrompt = false;
     saveDbNow();
     return sendJson(res, 200, { ok: true, user: publicUser(user), message: body.wantMembership ? '已記錄你的選擇。付款功能尚未開放，開放後即可完成付款開通。' : '已維持普通會員，額外點數保留。' });
+  }
+
+
+  /* ----- payment callbacks (gateway server-to-server) ----- */
+  if (route === '/api/payment/newebpay/notify') {
+    const c = paymentCfg();
+    if (body.TradeSha && body.TradeInfo) {
+      if (pay.newebpayTradeSha(body.TradeInfo, c.newebpay.hashKey, c.newebpay.hashIv) !== String(body.TradeSha).toUpperCase()) {
+        return sendJson(res, 400, { ok: false, error: 'BAD_SHA' });
+      }
+    }
+    let data;
+    try { data = pay.newebpayParseNotify(body.Period || body.TradeInfo, c.newebpay); }
+    catch { return sendJson(res, 400, { ok: false, error: 'DECRYPT_FAILED' }); }
+    const r = data.Result || {};
+    const order = db.paymentOrders.find(o => o.orderNo === r.MerOrderNo && o.provider === 'newebpay');
+    if (!order) return sendJson(res, 404, { ok: false, error: 'ORDER_NOT_FOUND' });
+    const user = db.users.find(u => u.id === order.userId);
+    if (r.PeriodNo) order.periodNo = r.PeriodNo;
+    if (r.TradeNo) order.tradeNo = r.TradeNo;
+    const amt = Number(r.Amt !== undefined ? r.Amt : order.amount);
+    if (data.Status === 'SUCCESS') {
+      if (order.trialBind && amt === 0) { order.status = 'trial_bind'; }
+      else {
+        if (amt !== order.amount) { adminLog('payment', '藍新通知金額不符 ' + order.orderNo + '：' + amt + ' vs ' + order.amount); saveDbNow(); return sendJson(res, 400, { ok: false, error: 'AMOUNT_MISMATCH' }); }
+        const fresh = recordCharge(order, 'newebpay:' + (r.TradeNo || r.PeriodNo || '') + ':' + (r.AuthDate || r.CreateTime || order.charges.length), amt, true, data.Message);
+        if (fresh && user) { order.status = 'active'; activatePaid(user, order); }
+      }
+      adminLog('payment', '藍新定期定額通知成功 ' + order.orderNo + ' NT$' + amt);
+    } else {
+      recordCharge(order, 'newebpay-fail:' + (r.TradeNo || '') + ':' + Date.now(), amt, false, data.Status + ' ' + (data.Message || ''));
+      order.status = 'past_due';
+      if (user && user.subscription) user.subscription.paymentStatus = 'failed';
+      adminLog('payment', '藍新扣款失敗 ' + order.orderNo + '：' + data.Status + ' ' + (data.Message || ''));
+    }
+    saveDbNow();
+    return sendJson(res, 200, { ok: true });
+  }
+  if (route === '/api/payment/ecpay/notify' || route === '/api/payment/ecpay/period-notify') {
+    const c = paymentCfg();
+    const reply = (code, msg) => { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(code + '|' + msg); };
+    if (!pay.ecpayVerifyMac(body, c.ecpay.hashKey, c.ecpay.hashIv)) return reply('0', 'CheckMacValue Error');
+    const order = db.paymentOrders.find(o => o.orderNo.slice(0, 20) === body.MerchantTradeNo && o.provider === 'ecpay');
+    if (!order) return reply('0', 'Order Not Found');
+    const user = db.users.find(u => u.id === order.userId);
+    if (body.TradeNo) order.tradeNo = body.TradeNo;
+    const amt = Number(body.TradeAmt !== undefined ? body.TradeAmt : order.amount);
+    if (String(body.RtnCode) === '1') {
+      if (amt !== order.amount) { adminLog('payment', '綠界通知金額不符 ' + order.orderNo + '：' + amt + ' vs ' + order.amount); saveDbNow(); return reply('0', 'Amount Mismatch'); }
+      const fresh = recordCharge(order, 'ecpay:' + (body.TradeNo || '') + ':' + (body.PaymentDate || body.TradeDate || order.charges.length), amt, true, body.RtnMsg || '');
+      if (fresh && user) { order.status = 'active'; activatePaid(user, order); }
+      adminLog('payment', '綠界定期定額通知成功 ' + order.orderNo + ' NT$' + amt);
+    } else {
+      recordCharge(order, 'ecpay-fail:' + (body.TradeNo || '') + ':' + Date.now(), amt, false, body.RtnCode + ' ' + (body.RtnMsg || ''));
+      order.status = 'past_due';
+      if (user && user.subscription) user.subscription.paymentStatus = 'failed';
+      adminLog('payment', '綠界扣款失敗 ' + order.orderNo + '：' + body.RtnCode + ' ' + (body.RtnMsg || ''));
+    }
+    saveDbNow();
+    return reply('1', 'OK');
   }
 
   /* ----- admin ----- */
@@ -744,7 +980,12 @@ async function handleApi(req, res, url) {
     const oldTier = user.tier;
     if (isPaidOrTrial && newTier > oldTier) {
       const refund = user.tierSource === 'trial' ? 0 : (planOf(oldTier).price || 0);
-      adminLog('refund', user.nickname + ' 由管理員從' + TIERS[oldTier] + '調升至' + TIERS[newTier] + '，原付費退還 NT$' + refund + (refund === 0 ? '（試用中，無需退款）' : ''));
+      let refundNote = refund === 0 ? '（試用中，無需退款）' : '（待人工退款）';
+      if (refund > 0 && paymentConfigured()) {
+        const rr = await refundLastCharge(user, refund);
+        refundNote = rr.ok ? '（已呼叫金流退款）' : '（金流退款未完成：' + rr.note + '，待人工退款）';
+      }
+      adminLog('refund', user.nickname + ' 由管理員從' + TIERS[oldTier] + '調升至' + TIERS[newTier] + '，原付費退還 NT$' + refund + refundNote);
     }
     const oldPlan = planOf(oldTier), newPlan = planOf(newTier);
     user.tier = newTier;
@@ -825,6 +1066,31 @@ async function handleApi(req, res, url) {
     return sendJson(res, sent.ok ? 200 : 502, sent.ok
       ? { ok: true, remainingQuota: sent.remainingQuota }
       : { ok: false, error: '測試信寄送失敗，請檢查 GAS 部署網址、共用密鑰與授權。' });
+  }
+
+  if (route === '/api/admin/payment' && req.method === 'GET') {
+    if (!needAdmin()) return;
+    const c = paymentCfg();
+    const mask = g => ({ merchantId: g.merchantId, hasHashKey: !!g.hashKey, hasHashIv: !!g.hashIv });
+    return sendJson(res, 200, { ok: true, provider: c.provider, env: c.env, publicBaseUrl: c.publicBaseUrl,
+      configured: paymentConfigured(), newebpay: mask(c.newebpay), ecpay: mask(c.ecpay),
+      recentOrders: db.paymentOrders.slice(0, 20).map(o => ({ orderNo: o.orderNo, nickname: o.nickname, provider: o.provider, amount: o.amount, status: o.status, createdAt: o.createdAt })) });
+  }
+  if (route === '/api/admin/payment/update') {
+    if (!needAdmin()) return;
+    const p = db.settings.payment;
+    if (['none', 'newebpay', 'ecpay'].includes(body.provider)) p.provider = body.provider;
+    if (['test', 'production'].includes(body.env)) p.env = body.env;
+    if (typeof body.publicBaseUrl === 'string') p.publicBaseUrl = body.publicBaseUrl.trim().replace(/\/$/, '');
+    for (const g of ['newebpay', 'ecpay']) {
+      if (!body[g]) continue;
+      if (typeof body[g].merchantId === 'string') p[g].merchantId = body[g].merchantId.trim();
+      if (body[g].hashKey) p[g].hashKey = String(body[g].hashKey).trim();
+      if (body[g].hashIv) p[g].hashIv = String(body[g].hashIv).trim();
+    }
+    adminLog('payment', '更新金流設定：' + p.provider + '（' + p.env + '）');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, configured: paymentConfigured() });
   }
   if (route === '/api/admin/logs' && req.method === 'GET') {
     if (!needAdmin()) return;

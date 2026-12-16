@@ -16,6 +16,15 @@ async function api(path, body, useAdmin) {
   return data;
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function submitGatewayForm(form) {
+  const f = document.createElement('form');
+  f.method = 'POST'; f.action = form.url;
+  for (const [k, v] of Object.entries(form.fields)) {
+    const i = document.createElement('input');
+    i.type = 'hidden'; i.name = k; i.value = v; f.appendChild(i);
+  }
+  document.body.appendChild(f); f.submit();
+}
 function fmt(n) { return n === null || n === undefined ? '無限制' : Number(n).toLocaleString('zh-TW'); }
 
 /* ---------- plans ---------- */
@@ -36,6 +45,7 @@ function renderPlans() {
     const current = me && me.tier === p.tier;
     const btn = p.tier === 0 ? '<p class="hint">免費</p>'
       : current ? '<p class="hint">目前方案</p>'
+      : me && me.trialUsed ? `<button class="primary" data-checkout="${p.tier}">${plansData.paymentConfigured ? '付費訂閱' : '訂閱（付款即將開放）'}</button>`
       : me ? `<button class="primary" data-trial="${p.tier}">開始免費試用</button>`
       : '<p class="hint">登入後可開始免費試用</p>';
     return `<div class="plan ${current ? 'current' : ''}"><h3>${esc(p.name)}會員</h3>
@@ -47,10 +57,21 @@ function renderPlans() {
     try {
       const r = await api('/api/subscribe/start-trial', { tier: Number(b.dataset.trial), billing });
       me = r.user; renderApp(); renderPlans(); renderModels();
-      alert('免費試用開始！權益到 ' + new Date(me.subscription.endsAt).toLocaleDateString('zh-TW') + '，隨時可以取消自動續訂。');
+      alert(r.message || '免費試用開始！');
+      if (r.checkoutForm) submitGatewayForm(r.checkoutForm);
     } catch (e) { $('planError').textContent = e.message; }
   });
 }
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-checkout]');
+  if (!b) return;
+  $('planError').textContent = '';
+  try {
+    const r = await api('/api/subscribe/checkout', { tier: Number(b.dataset.checkout), billing });
+    if (r.checkoutForm) submitGatewayForm(r.checkoutForm);
+    else alert(r.message || '已記錄。');
+  } catch (err) { $('planError').textContent = err.message; }
+});
 function renderModels() {
   if (!plansData) return;
   $('modelSelect').innerHTML = plansData.models.map(m => {
@@ -295,7 +316,7 @@ $('adminEntry').onclick = async () => {
 };
 async function renderAdmin(tab) {
   tab = tab || 'overview';
-  const tabs = [['overview', '總覽'], ['users', '會員管理'], ['pricing', '定價管理'], ['email', '寄信設定'], ['logs', '紀錄查詢'], ['account', '帳號設定']];
+  const tabs = [['overview', '總覽'], ['users', '會員管理'], ['pricing', '定價管理'], ['email', '寄信設定'], ['payment', '金流設定'], ['logs', '紀錄查詢'], ['account', '帳號設定']];
   $('adminBox').innerHTML = `<h2>總管理員後台</h2>
     <div class="admin-tabs">${tabs.map(([k, n]) => `<button data-atab="${k}" class="${k === tab ? 'active' : ''}">${n}</button>`).join('')}
     <button id="admLogout">登出後台</button></div><div id="adminContent">載入中…</div>`;
@@ -400,6 +421,39 @@ async function renderAdmin(tab) {
           $('testResult').style.color = '#9fe08a';
           $('testResult').textContent = '測試信已寄出' + (r2.remainingQuota !== undefined ? '，今日剩餘額度約 ' + r2.remainingQuota + ' 封' : '') + '，請去信箱確認。';
         } catch (e) { $('testResult').style.color = ''; $('testResult').textContent = e.message; }
+      };
+    } else if (tab === 'payment') {
+      const r = await api('/api/admin/payment', null, true);
+      box.innerHTML = `
+        <p>金流狀態：<b>${r.configured ? '已設定（' + (r.provider === 'newebpay' ? '藍新' : '綠界') + '／' + (r.env === 'production' ? '正式' : '測試') + '）' : '未啟用，付款維持待付款說明'}</b></p>
+        <label>啟用金流<select id="payProvider">
+          <option value="none" ${r.provider === 'none' ? 'selected' : ''}>未啟用</option>
+          <option value="newebpay" ${r.provider === 'newebpay' ? 'selected' : ''}>藍新 NewebPay</option>
+          <option value="ecpay" ${r.provider === 'ecpay' ? 'selected' : ''}>綠界 ECPay</option></select></label>
+        <label>環境<select id="payEnv">
+          <option value="test" ${r.env === 'test' ? 'selected' : ''}>測試環境</option>
+          <option value="production" ${r.env === 'production' ? 'selected' : ''}>正式環境</option></select></label>
+        <label>公開網址（callback 用）<input id="payBase" value="${esc(r.publicBaseUrl)}" placeholder="https://你的網域"></label>
+        <h3>藍新 NewebPay</h3>
+        <label>商店代號<input id="npMid" value="${esc(r.newebpay.merchantId)}"></label>
+        <label>HashKey（32字元）<input id="npKey" type="password" placeholder="${r.newebpay.hasHashKey ? '已設定，留空不改' : ''}"></label>
+        <label>HashIV（16字元）<input id="npIv" type="password" placeholder="${r.newebpay.hasHashIv ? '已設定，留空不改' : ''}"></label>
+        <h3>綠界 ECPay</h3>
+        <label>特店編號<input id="ecMid" value="${esc(r.ecpay.merchantId)}"></label>
+        <label>HashKey<input id="ecKey" type="password" placeholder="${r.ecpay.hasHashKey ? '已設定，留空不改' : ''}"></label>
+        <label>HashIV<input id="ecIv" type="password" placeholder="${r.ecpay.hasHashIv ? '已設定，留空不改' : ''}"></label>
+        <button class="primary" id="paySave">儲存金流設定</button>
+        <p class="hint">金鑰只存在伺服器，畫面不會顯示明文。申請資格與步驟見 README 金流章節。</p>
+        <h3>最近訂單</h3>
+        ${r.recentOrders.map(o => `<div class="item"><span>${esc(o.orderNo)} ${esc(o.nickname)} ${esc(o.provider)} NT$${o.amount} ${esc(o.status)}</span><small>${new Date(o.createdAt).toLocaleString('zh-TW')}</small></div>`).join('') || '<p class="hint">尚無訂單</p>'}`;
+      $('paySave').onclick = async () => {
+        const r2 = await api('/api/admin/payment/update', {
+          provider: $('payProvider').value, env: $('payEnv').value, publicBaseUrl: $('payBase').value,
+          newebpay: { merchantId: $('npMid').value, hashKey: $('npKey').value, hashIv: $('npIv').value },
+          ecpay: { merchantId: $('ecMid').value, hashKey: $('ecKey').value, hashIv: $('ecIv').value },
+        }, true);
+        alert(r2.configured ? '金流已設定完成' : '已儲存（尚未完整設定，付款維持待付款）');
+        renderAdmin('payment');
       };
     } else if (tab === 'logs') {
       const r = await api('/api/admin/logs', null, true);

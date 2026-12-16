@@ -1,1 +1,14 @@
-{"description":"PIPI AI — 可獨立部署的 AI 助理服務（零外部依賴）","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"pipi-ai","scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "description": "PIPI AI — 可獨立部署的 AI 助理服務（零外部依賴）",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "main": "server.js",
+  "name": "pipi-ai",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/payment.test.js"
+  },
+  "version": "1.0.0"
+}
