@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PIPI AI</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="logo">🤖</div>
+  <h1>PIPI <span>AI</span></h1>
+  <p id="tagline">註冊後就能跟你的 AI 對話。</p>
+</header>
+
+<main>
+  <!-- Auth -->
+  <section id="authCard" class="card">
+    <div class="tabs">
+      <button id="tabRegister" class="tab active">註冊新帳號</button>
+      <button id="tabLogin" class="tab">登入</button>
+    </div>
+
+    <div id="registerBox">
+      <ol class="steps" id="regSteps">
+        <li class="on">輸入 email</li><li>驗證碼</li><li>是否有邀請碼</li><li>暱稱與 AI 名稱</li><li>設定密碼</li>
+      </ol>
+      <div id="regStep1">
+        <p class="notice" id="emailNotice" hidden></p>
+        <label>你的 email<input id="regEmail" type="email" placeholder="you@example.com" autocomplete="email"></label>
+        <button class="primary" id="regSendCode">寄送驗證碼</button>
+      </div>
+      <div id="regStep2" hidden>
+        <p>驗證碼已寄到你的信箱（10 分鐘內有效）。</p>
+        <label>驗證碼<input id="regCode" inputmode="numeric" maxlength="6" placeholder="6 位數字"></label>
+        <button class="primary" id="regVerify">驗證</button>
+        <button class="ghost" id="regResend">重新寄送</button>
+      </div>
+      <div id="regStep3" hidden>
+        <p class="big-q">是否有邀請碼？</p>
+        <p class="hint">有邀請碼的話，你和分享的人各得 100,000 額外點數。</p>
+        <div class="row">
+          <button class="primary" id="inviteYes">是</button>
+          <button class="ghost" id="inviteNo">否</button>
+        </div>
+        <div id="inviteInputBox" hidden>
+          <label>邀請碼<input id="inviteCode" placeholder="例如 PIPI-OFFICIAL"></label>
+          <button class="primary" id="inviteConfirm">確認邀請碼</button>
+        </div>
+      </div>
+      <div id="regStep4" hidden>
+        <label>你的暱稱（不能跟別人重複）<input id="regNickname" maxlength="30"></label>
+        <label>幫你的 AI 取名字<input id="regAiName" maxlength="30" placeholder="例如：皮皮"></label>
+        <button class="primary" id="regToPassword">下一步</button>
+      </div>
+      <div id="regStep5" hidden>
+        <label>設定密碼（至少 6 個字）<input id="regPassword" type="password" autocomplete="new-password"></label>
+        <button class="primary" id="regComplete">完成註冊</button>
+      </div>
+    </div>
+
+    <div id="loginBox" hidden>
+      <div class="tabs small">
+        <button id="tabLoginPassword" class="tab active">密碼登入</button>
+        <button id="tabLoginCode" class="tab">驗證碼登入</button>
+      </div>
+      <label>email<input id="loginEmail" type="email" autocomplete="email"></label>
+      <div id="loginPasswordBox">
+        <label>密碼<input id="loginPassword" type="password" autocomplete="current-password"></label>
+        <button class="primary" id="loginBtn">登入</button>
+      </div>
+      <div id="loginCodeBox" hidden>
+        <button class="ghost" id="loginSendCode">寄送驗證碼</button>
+        <label>驗證碼<input id="loginCode" inputmode="numeric" maxlength="6"></label>
+        <button class="primary" id="loginCodeBtn">用驗證碼登入</button>
+      </div>
+    </div>
+    <p class="error" id="authError"></p>
+  </section>
+
+  <!-- App -->
+  <section id="appBox" hidden>
+    <div class="card" id="profileCard"></div>
+    <div class="card" id="expiryCard" hidden></div>
+    <div class="card">
+      <h2>跟你的 AI 對話</h2>
+      <div class="row wrap">
+        <select id="modelSelect"></select>
+        <select id="convSelect"><option value="">新對話</option></select>
+        <button class="ghost" id="newConvBtn">開新對話</button>
+      </div>
+      <div id="chatLog" class="chat"></div>
+      <div class="row">
+        <input id="chatInput" placeholder="輸入訊息…" style="flex:1">
+        <button class="primary" id="chatSend">送出</button>
+      </div>
+      <p class="error" id="chatError"></p>
+    </div>
+    <div class="card" id="referralCard"></div>
+    <div class="card">
+      <h2>點數明細</h2>
+      <div id="pointsList" class="list"></div>
+    </div>
+    <button class="ghost" id="logoutBtn">登出</button>
+  </section>
+
+  <!-- Plans -->
+  <section class="card">
+    <div class="row between"><h2>會員方案</h2>
+      <div class="tabs small" style="width:auto">
+        <button id="billMonthly" class="tab active">月繳</button>
+        <button id="billYearly" class="tab">年繳 8 折</button>
+      </div>
+    </div>
+    <p class="hint">付費方案第一個月免費，隨時可以取消自動續訂（就算是訂最貴的、馬上取消也可以，免費月用完才結束，不扣款）。</p>
+    <div id="plansBox" class="plans"></div>
+    <p class="error" id="planError"></p>
+  </section>
+
+  <!-- Admin -->
+  <section class="card" id="adminCard">
+    <button class="ghost" id="adminEntry">總管理員登入</button>
+    <div id="adminBox" hidden></div>
+  </section>
+</main>
+<footer>PIPI AI</footer>
+<script src="/app.js"></script>
+</body>
+</html>

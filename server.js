@@ -1,0 +1,732 @@
+'use strict';
+/*
+ * PIPI AI — standalone server (zero external dependencies, Node.js 18+)
+ * Data is stored in data/db.json. For production, replace with a real database.
+ * Secrets come from environment variables only — never hard-code them here.
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DATA_DIR = path.join(ROOT, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const PORT = Number(process.env.PORT || 3000);
+
+const TIERS = ['普通', '一般', '低階', '中階', '高階'];
+const MODELS = {
+  lite:  { name: 'PIPI-Lite',  minTier: 0, env: 'MODEL_LITE',  fallback: 'gpt-4o-mini', desc: '快速回答' },
+  coder: { name: 'PIPI-Coder', minTier: 0, env: 'MODEL_CODER', fallback: 'gpt-4o-mini', desc: '寫程式與除錯' },
+  pro:   { name: 'PIPI-Pro',   minTier: 2, env: 'MODEL_PRO',   fallback: 'gpt-4o',      desc: '深入推理（低階以上）' },
+  ultra: { name: 'PIPI-Ultra', minTier: 3, env: 'MODEL_ULTRA', fallback: 'gpt-4o',      desc: '旗艦模型（中階／高階）' },
+};
+
+function defaultSettings() {
+  return {
+    plans: [ // monthly fee (NT$) and monthly points per tier
+      { tier: '普通', price: 0,    monthlyPoints: 10000 },
+      { tier: '一般', price: 50,   monthlyPoints: 30000 },
+      { tier: '低階', price: 130,  monthlyPoints: 100000 },
+      { tier: '中階', price: 600,  monthlyPoints: 500000 },
+      { tier: '高階', price: 3000, monthlyPoints: null }, // null = unlimited
+    ],
+    modelCosts: { lite: 10, coder: 30, pro: 100, ultra: 300 },
+    referralReward: 100000,
+    referralCap: 30,
+    officialCode: 'PIPI-OFFICIAL',
+    officialCodeLimit: 100,
+    officialCodeUsed: 0,
+  };
+}
+function defaultDb() {
+  return {
+    settings: defaultSettings(),
+    users: [], conversations: [], pointTransactions: [], referrals: [],
+    codes: [], adminLogs: [],
+    admin: { passwordHash: null },
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
+  };
+}
+let db;
+function loadDb() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (fs.existsSync(DB_FILE)) {
+    try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+    catch { db = defaultDb(); }
+  } else db = defaultDb();
+  const d = defaultDb();
+  for (const k of Object.keys(d)) if (db[k] === undefined) db[k] = d[k];
+  db.settings = Object.assign(defaultSettings(), db.settings || {});
+  saveDb();
+}
+let saveTimer = null;
+function saveDb() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  }, 30);
+}
+function saveDbNow() {
+  clearTimeout(saveTimer);
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+/* ---------- crypto helpers ---------- */
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return salt + ':' + hash;
+}
+function verifyPassword(password, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, hash] = stored.split(':');
+  const calc = crypto.scryptSync(password, salt, 64);
+  const orig = Buffer.from(hash, 'hex');
+  return calc.length === orig.length && crypto.timingSafeEqual(calc, orig);
+}
+function sha256(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
+function sessionSecret() { return process.env.SESSION_SECRET || db.sessionSecret; }
+function signToken(payload, ttlMs) {
+  const body = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + ttlMs })).toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(body).digest('base64url');
+  return body + '.' + sig;
+}
+function verifyToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [body, sig] = token.split('.');
+  const expect = crypto.createHmac('sha256', sessionSecret()).update(body).digest('base64url');
+  const a = Buffer.from(sig), b = Buffer.from(expect);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!payload.exp || payload.exp < Date.now()) return null;
+    return payload;
+  } catch { return null; }
+}
+function uid() { return crypto.randomBytes(12).toString('hex'); }
+function shareCodeGen() {
+  let code;
+  do { code = 'PIPI-' + crypto.randomBytes(3).toString('hex').toUpperCase(); }
+  while (db.users.some(u => u.shareCode === code));
+  return code;
+}
+
+/* ---------- time / points ---------- */
+function taipeiMonthKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit' }).formatToParts(date);
+  const y = parts.find(p => p.type === 'year').value;
+  const m = parts.find(p => p.type === 'month').value;
+  return y + '-' + m;
+}
+function planOf(tierIdx) { return db.settings.plans[tierIdx]; }
+function logPoints(user, amount, type, note) {
+  db.pointTransactions.unshift({ id: uid(), userId: user.id, nickname: user.nickname, amount, type, note, at: new Date().toISOString() });
+  if (db.pointTransactions.length > 5000) db.pointTransactions.length = 5000;
+}
+function refillMonthly(user) {
+  const key = taipeiMonthKey();
+  if (user.pointsMonth === key) return;
+  user.pointsMonth = key;
+  const plan = planOf(user.tier);
+  user.monthlyPoints = plan.monthlyPoints === null ? null : plan.monthlyPoints;
+  logPoints(user, plan.monthlyPoints || 0, 'monthly_refill', '每月點數補滿（' + TIERS[user.tier] + '）');
+}
+function totalPoints(user) {
+  if (user.monthlyPoints === null) return null; // unlimited
+  return user.monthlyPoints + user.extraPoints;
+}
+
+/* ---------- membership expiry ---------- */
+function checkExpiry(user) {
+  const now = Date.now();
+  let expired = false;
+  if (user.subscription && user.subscription.status === 'trial' && user.subscription.endsAt && new Date(user.subscription.endsAt).getTime() <= now) expired = true;
+  if (user.adminTerm && !user.adminTerm.permanent && user.adminTerm.expiresAt && new Date(user.adminTerm.expiresAt).getTime() <= now) expired = true;
+  if (expired && user.tier > 0) {
+    user.tier = 0;
+    user.tierSource = 'free';
+    user.subscription = null;
+    user.adminTerm = null;
+    user.pendingExpiryPrompt = true;
+    const plan = planOf(0);
+    if (user.monthlyPoints === null || user.monthlyPoints > plan.monthlyPoints) user.monthlyPoints = plan.monthlyPoints;
+    logPoints(user, 0, 'expiry', '會員效期到期，降回普通會員（額外點數保留）');
+    saveDb();
+  }
+}
+function publicUser(user) {
+  refillMonthly(user); checkExpiry(user);
+  return {
+    id: user.id, email: user.email, nickname: user.nickname, aiName: user.aiName,
+    tier: user.tier, tierName: TIERS[user.tier], tierSource: user.tierSource,
+    monthlyPoints: user.monthlyPoints, extraPoints: user.extraPoints,
+    totalPoints: totalPoints(user), pointsMonth: user.pointsMonth,
+    shareCode: user.shareCode, referralCount: user.referralCount, referralEarned: user.referralEarned,
+    trialUsed: user.trialUsed, subscription: user.subscription, adminTerm: user.adminTerm,
+    pendingExpiryPrompt: !!user.pendingExpiryPrompt, createdAt: user.createdAt,
+  };
+}
+function adminLog(type, detail) {
+  db.adminLogs.unshift({ id: uid(), type, detail, at: new Date().toISOString() });
+  if (db.adminLogs.length > 2000) db.adminLogs.length = 2000;
+}
+
+/* ---------- email via Google Apps Script webhook ---------- */
+function emailConfigured() { return !!(process.env.GAS_WEBHOOK_URL && process.env.GAS_SHARED_SECRET); }
+async function sendEmail(to, subject, body) {
+  if (!emailConfigured()) return { ok: false, error: 'EMAIL_NOT_CONFIGURED' };
+  try {
+    const res = await fetch(process.env.GAS_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: process.env.GAS_SHARED_SECRET, to, subject, body }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok !== true) return { ok: false, error: data.error || ('HTTP_' + res.status), remainingQuota: data.remainingQuota };
+    return { ok: true, remainingQuota: data.remainingQuota };
+  } catch (e) { return { ok: false, error: 'EMAIL_SEND_FAILED' }; }
+}
+
+/* ---------- verification codes ---------- */
+const CODE_TTL = 10 * 60 * 1000, CODE_MAX_ATTEMPTS = 5, CODE_COOLDOWN = 60 * 1000;
+async function requestCode(email, purpose) {
+  if (!emailConfigured()) return { ok: false, status: 503, error: '寄信服務尚未設定，註冊與驗證碼登入暫時停用。站長完成 Google 寄信設定後就會開放。' };
+  const now = Date.now();
+  const recent = db.codes.find(c => c.email === email && c.purpose === purpose && now - c.createdAt < CODE_COOLDOWN);
+  if (recent) return { ok: false, status: 429, error: '請等 60 秒後再重新寄送驗證碼。' };
+  const today = db.codes.filter(c => c.email === email && taipeiMonthKey(new Date(c.createdAt)) === taipeiMonthKey() && new Date(c.createdAt).getDate() === new Date().getDate()).length;
+  if (today >= 10) return { ok: false, status: 429, error: '這個 email 今天寄送次數已達上限，請明天再試。' };
+  const code = String(crypto.randomInt(100000, 1000000));
+  db.codes = db.codes.filter(c => !(c.email === email && c.purpose === purpose));
+  db.codes.push({ email, purpose, codeHash: sha256(email + ':' + code), createdAt: now, expiresAt: now + CODE_TTL, attempts: 0 });
+  saveDb();
+  const sent = await sendEmail(email, 'PIPI AI 驗證碼', '你的 PIPI AI 驗證碼是：' + code + '\n10 分鐘內有效。如果不是你本人操作，請忽略這封信。');
+  if (!sent.ok) {
+    db.codes = db.codes.filter(c => !(c.email === email && c.purpose === purpose));
+    saveDb();
+    return { ok: false, status: 502, error: '驗證碼寄送失敗，請稍後再試。' };
+  }
+  return { ok: true };
+}
+function verifyCode(email, purpose, code) {
+  const rec = db.codes.find(c => c.email === email && c.purpose === purpose);
+  if (!rec) return { ok: false, error: '驗證碼不正確或已過期，請重新寄送。' };
+  if (rec.expiresAt < Date.now()) return { ok: false, error: '驗證碼已過期，請重新寄送。' };
+  if (rec.attempts >= CODE_MAX_ATTEMPTS) return { ok: false, error: '錯誤次數太多，請重新寄送驗證碼。' };
+  if (sha256(email + ':' + code) !== rec.codeHash) {
+    rec.attempts += 1; saveDb();
+    return { ok: false, error: '驗證碼不正確，請再確認。' };
+  }
+  db.codes = db.codes.filter(c => c !== rec);
+  saveDb();
+  return { ok: true };
+}
+
+/* ---------- invite codes ---------- */
+function validateInvite(code, selfEmail) {
+  if (!code) return { ok: false, error: '請輸入邀請碼。' };
+  const c = String(code).trim().toUpperCase();
+  if (c === String(db.settings.officialCode).toUpperCase()) {
+    if (db.settings.officialCodeUsed >= db.settings.officialCodeLimit) return { ok: false, error: '官方代碼已用完。' };
+    return { ok: true, type: 'official' };
+  }
+  const sharer = db.users.find(u => u.shareCode.toUpperCase() === c);
+  if (!sharer) return { ok: false, error: '邀請碼無效，請確認後再試，或按「否」跳過。' };
+  if (selfEmail && sharer.email === selfEmail) return { ok: false, error: '不能使用自己的分享代碼。' };
+  return { ok: true, type: 'share', sharer };
+}
+function applyInvite(newUser, code) {
+  const v = validateInvite(code, newUser.email);
+  if (!v.ok) return v;
+  const reward = db.settings.referralReward;
+  newUser.extraPoints += reward;
+  logPoints(newUser, reward, 'referral_invitee', '使用邀請碼獎勵');
+  if (v.type === 'official') {
+    db.settings.officialCodeUsed += 1;
+    db.referrals.unshift({ id: uid(), type: 'official', invitee: newUser.nickname, reward, at: new Date().toISOString() });
+  } else {
+    const sharer = v.sharer;
+    let sharerReward = 0;
+    if (sharer.referralCount < db.settings.referralCap) {
+      sharerReward = reward;
+      sharer.extraPoints += reward;
+      sharer.referralEarned += reward;
+      logPoints(sharer, reward, 'referral_sharer', '邀請 ' + newUser.nickname + ' 註冊獎勵');
+    }
+    sharer.referralCount += 1;
+    db.referrals.unshift({ id: uid(), type: 'share', sharer: sharer.nickname, invitee: newUser.nickname, reward, sharerReward, at: new Date().toISOString() });
+  }
+  return { ok: true };
+}
+
+/* ---------- AI ---------- */
+function aiConfigured() { return !!process.env.AI_API_KEY; }
+async function callAI(modelKey, user, history) {
+  const base = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
+  const model = process.env[MODELS[modelKey].env] || MODELS[modelKey].fallback;
+  const system = '你是「' + user.aiName + '」，使用者的 AI 助理。使用者的暱稱是「' + user.nickname + '」，請用這個暱稱稱呼對方，並以「' + user.aiName + '」自稱。用繁體中文回答，除非使用者使用其他語言。你可以聊天、寫程式、除錯、翻譯。';
+  const res = await fetch(base + '/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.AI_API_KEY },
+    body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, ...history] }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error('AI_HTTP_' + res.status);
+  const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+  if (!text) throw new Error('AI_EMPTY');
+  return text;
+}
+
+/* ---------- HTTP plumbing ---------- */
+const rateMap = new Map();
+function rateLimited(ip, bucket, limit, windowMs) {
+  const key = ip + ':' + bucket, now = Date.now();
+  const arr = (rateMap.get(key) || []).filter(t => now - t < windowMs);
+  arr.push(now); rateMap.set(key, arr);
+  return arr.length > limit;
+}
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > 1024 * 1024) { reject(new Error('TOO_LARGE')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('BAD_JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function authUser(req) {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const p = verifyToken(token);
+  if (!p || p.kind !== 'user') return null;
+  return db.users.find(u => u.id === p.sub) || null;
+}
+function authAdmin(req) {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const p = verifyToken(token);
+  return !!(p && p.kind === 'admin');
+}
+function plansPayload() {
+  return {
+    tiers: db.settings.plans.map((p, i) => ({
+      tier: i, name: p.tier, price: p.price,
+      yearlyPrice: Math.round(p.price * 12 * 0.8),
+      monthlyPoints: p.monthlyPoints,
+    })),
+    models: Object.entries(MODELS).map(([key, m]) => ({
+      key, name: m.name, desc: m.desc, minTier: m.minTier, minTierName: TIERS[m.minTier],
+      cost: db.settings.modelCosts[key],
+    })),
+    emailConfigured: emailConfigured(),
+    aiConfigured: aiConfigured(),
+    referralReward: db.settings.referralReward,
+    referralCap: db.settings.referralCap,
+  };
+}
+
+async function handleApi(req, res, url) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const route = url.pathname;
+  let body = {};
+  if (req.method === 'POST') { try { body = await readBody(req); } catch { return sendJson(res, 400, { ok: false, error: '請求格式錯誤。' }); } }
+  const needUser = () => { const u = authUser(req); if (!u) sendJson(res, 401, { ok: false, error: '請先登入。' }); return u; };
+  const needAdmin = () => { if (!authAdmin(req)) { sendJson(res, 401, { ok: false, error: '總管理員登入已失效，請重新登入。' }); return false; } return true; };
+
+  /* ----- public ----- */
+  if (route === '/api/plans' && req.method === 'GET') return sendJson(res, 200, { ok: true, ...plansPayload() });
+  if (route === '/api/status' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, emailConfigured: emailConfigured(), aiConfigured: aiConfigured(), adminActivated: !!db.admin.passwordHash });
+  }
+
+  /* ----- registration ----- */
+  if (route === '/api/register/request-code') {
+    if (rateLimited(ip, 'code', 10, 10 * 60 * 1000)) return sendJson(res, 429, { ok: false, error: '操作太頻繁，請稍後再試。' });
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return sendJson(res, 400, { ok: false, error: '請輸入正確的 email。' });
+    if (db.users.some(u => u.email === email)) return sendJson(res, 400, { ok: false, error: '這個 email 已經註冊過了，請直接登入。' });
+    const r = await requestCode(email, 'register');
+    return sendJson(res, r.ok ? 200 : r.status, r.ok ? { ok: true } : { ok: false, error: r.error });
+  }
+  if (route === '/api/register/verify-code') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const r = verifyCode(email, 'register', String(body.code || '').trim());
+    if (!r.ok) return sendJson(res, 400, { ok: false, error: r.error });
+    return sendJson(res, 200, { ok: true, regToken: signToken({ kind: 'register', email }, 30 * 60 * 1000) });
+  }
+  if (route === '/api/register/validate-invite') {
+    const p = verifyToken(body.regToken);
+    if (!p || p.kind !== 'register') return sendJson(res, 401, { ok: false, error: '註冊流程已逾時，請重新開始。' });
+    const v = validateInvite(body.inviteCode, p.email);
+    return sendJson(res, v.ok ? 200 : 400, v.ok ? { ok: true } : { ok: false, error: v.error });
+  }
+  if (route === '/api/register/complete') {
+    const p = verifyToken(body.regToken);
+    if (!p || p.kind !== 'register') return sendJson(res, 401, { ok: false, error: '註冊流程已逾時，請重新開始。' });
+    const nickname = String(body.nickname || '').trim();
+    const aiName = String(body.aiName || '').trim();
+    const password = String(body.password || '');
+    if (nickname.length < 1 || nickname.length > 30) return sendJson(res, 400, { ok: false, error: '暱稱需為 1–30 個字。' });
+    if (db.users.some(u => u.nickname.toLowerCase() === nickname.toLowerCase())) return sendJson(res, 400, { ok: false, error: '這個暱稱已經有人用了，請換一個。' });
+    if (aiName.length < 1 || aiName.length > 30) return sendJson(res, 400, { ok: false, error: 'AI 名稱需為 1–30 個字。' });
+    if (password.length < 6) return sendJson(res, 400, { ok: false, error: '密碼至少 6 個字。' });
+    if (db.users.some(u => u.email === p.email)) return sendJson(res, 400, { ok: false, error: '這個 email 已經註冊過了，請直接登入。' });
+    if (body.hasInvite && body.inviteCode) {
+      const v = validateInvite(body.inviteCode, p.email);
+      if (!v.ok) return sendJson(res, 400, { ok: false, error: v.error });
+    }
+    const user = {
+      id: uid(), email: p.email, nickname, aiName,
+      passwordHash: hashPassword(password),
+      tier: 0, tierSource: 'free',
+      monthlyPoints: planOf(0).monthlyPoints, extraPoints: 0, pointsMonth: taipeiMonthKey(),
+      shareCode: shareCodeGen(), referralCount: 0, referralEarned: 0,
+      trialUsed: false, subscription: null, adminTerm: null, pendingExpiryPrompt: false,
+      createdAt: new Date().toISOString(),
+    };
+    db.users.push(user);
+    logPoints(user, user.monthlyPoints, 'monthly_refill', '註冊贈送本月點數（普通會員）');
+    if (body.hasInvite && body.inviteCode) applyInvite(user, body.inviteCode);
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'user', sub: user.id }, 30 * 24 * 3600 * 1000), user: publicUser(user) });
+  }
+
+  /* ----- login ----- */
+  if (route === '/api/login/password') {
+    if (rateLimited(ip, 'login', 20, 10 * 60 * 1000)) return sendJson(res, 429, { ok: false, error: '嘗試次數太多，請稍後再試。' });
+    const email = String(body.email || '').trim().toLowerCase();
+    const user = db.users.find(u => u.email === email);
+    if (!user || !verifyPassword(String(body.password || ''), user.passwordHash)) {
+      return sendJson(res, 401, { ok: false, error: 'email 或密碼不正確。' });
+    }
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'user', sub: user.id }, 30 * 24 * 3600 * 1000), user: publicUser(user) });
+  }
+  if (route === '/api/login/request-code') {
+    if (rateLimited(ip, 'code', 10, 10 * 60 * 1000)) return sendJson(res, 429, { ok: false, error: '操作太頻繁，請稍後再試。' });
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return sendJson(res, 400, { ok: false, error: '請輸入正確的 email。' });
+    if (!emailConfigured()) return sendJson(res, 503, { ok: false, error: '寄信服務尚未設定，驗證碼登入暫時停用，請用密碼登入。' });
+    // Do not reveal whether the account exists: only actually send if it does.
+    if (db.users.some(u => u.email === email)) {
+      const r = await requestCode(email, 'login');
+      if (!r.ok) return sendJson(res, r.status, { ok: false, error: r.error });
+    }
+    return sendJson(res, 200, { ok: true, message: '如果這個 email 已註冊，驗證碼已寄出。' });
+  }
+  if (route === '/api/login/verify-code') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const r = verifyCode(email, 'login', String(body.code || '').trim());
+    const user = db.users.find(u => u.email === email);
+    if (!r.ok || !user) return sendJson(res, 401, { ok: false, error: '驗證碼不正確或已過期。' });
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'user', sub: user.id }, 30 * 24 * 3600 * 1000), user: publicUser(user) });
+  }
+
+  /* ----- user ----- */
+  if (route === '/api/me' && req.method === 'GET') {
+    const user = needUser(); if (!user) return;
+    return sendJson(res, 200, { ok: true, user: publicUser(user), ...plansPayload() });
+  }
+  if (route === '/api/me/points' && req.method === 'GET') {
+    const user = needUser(); if (!user) return;
+    return sendJson(res, 200, { ok: true, transactions: db.pointTransactions.filter(t => t.userId === user.id).slice(0, 100) });
+  }
+  if (route === '/api/conversations' && req.method === 'GET') {
+    const user = needUser(); if (!user) return;
+    const list = db.conversations.filter(c => c.userId === user.id)
+      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return sendJson(res, 200, { ok: true, conversations: list });
+  }
+  if (route === '/api/conversations/get') {
+    const user = needUser(); if (!user) return;
+    const conv = db.conversations.find(c => c.id === body.id && c.userId === user.id);
+    if (!conv) return sendJson(res, 404, { ok: false, error: '找不到對話。' });
+    return sendJson(res, 200, { ok: true, conversation: conv });
+  }
+  if (route === '/api/chat') {
+    const user = needUser(); if (!user) return;
+    if (rateLimited(ip, 'chat', 60, 60 * 1000)) return sendJson(res, 429, { ok: false, error: '傳送太頻繁，請稍等一下。' });
+    refillMonthly(user); checkExpiry(user);
+    const modelKey = MODELS[body.model] ? body.model : 'lite';
+    const model = MODELS[modelKey];
+    if (user.tier < model.minTier) return sendJson(res, 403, { ok: false, error: model.name + ' 需要' + TIERS[model.minTier] + '以上會員。' });
+    const message = String(body.message || '').trim();
+    if (!message) return sendJson(res, 400, { ok: false, error: '請輸入訊息。' });
+    if (!aiConfigured()) return sendJson(res, 503, { ok: false, error: 'AI 尚未設定（站長需設定 AI_API_KEY），目前無法回答。' });
+    const cost = db.settings.modelCosts[modelKey];
+    const unlimited = user.monthlyPoints === null;
+    if (!unlimited && totalPoints(user) < cost) {
+      return sendJson(res, 402, { ok: false, error: '點數不足（需要 ' + cost + ' 點，目前 ' + totalPoints(user) + ' 點）。可以邀請朋友賺點數，或升級會員。' });
+    }
+    let conv = body.conversationId ? db.conversations.find(c => c.id === body.conversationId && c.userId === user.id) : null;
+    if (!conv) {
+      conv = { id: uid(), userId: user.id, title: message.slice(0, 30), messages: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+      db.conversations.push(conv);
+    }
+    const history = conv.messages.slice(-20).map(m => ({ role: m.role, content: m.content }));
+    history.push({ role: 'user', content: message });
+    let reply;
+    try { reply = await callAI(modelKey, user, history); }
+    catch { return sendJson(res, 502, { ok: false, error: 'AI 回答失敗，這次沒有扣點，請再試一次。' }); }
+    // Deduct only after a successful reply: monthly points first, then extra.
+    if (!unlimited) {
+      let remain = cost;
+      const fromMonthly = Math.min(user.monthlyPoints, remain);
+      user.monthlyPoints -= fromMonthly; remain -= fromMonthly;
+      if (remain > 0) user.extraPoints -= remain;
+      logPoints(user, -cost, 'chat', model.name + ' 對話扣點');
+    }
+    conv.messages.push({ role: 'user', content: message, at: new Date().toISOString() });
+    conv.messages.push({ role: 'assistant', content: reply, model: modelKey, at: new Date().toISOString() });
+    conv.updatedAt = new Date().toISOString();
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, reply, conversationId: conv.id, user: publicUser(user) });
+  }
+
+  /* ----- subscription ----- */
+  if (route === '/api/subscribe/start-trial') {
+    const user = needUser(); if (!user) return;
+    checkExpiry(user);
+    const tier = Number(body.tier);
+    const billing = body.billing === 'yearly' ? 'yearly' : 'monthly';
+    if (!Number.isInteger(tier) || tier < 1 || tier > 4) return sendJson(res, 400, { ok: false, error: '請選擇付費方案。' });
+    if (user.trialUsed) return sendJson(res, 400, { ok: false, error: '免費試用每帳號只能使用一次。付款功能尚未開放，無法直接訂閱。' });
+    if (user.subscription && user.subscription.status === 'trial') return sendJson(res, 400, { ok: false, error: '你已經在免費試用中。' });
+    const now = new Date();
+    const ends = new Date(now); ends.setMonth(ends.getMonth() + 1);
+    const oldPlan = planOf(user.tier), newPlan = planOf(tier);
+    user.tier = tier; user.tierSource = 'trial'; user.trialUsed = true;
+    user.subscription = { status: 'trial', tier, billing, startedAt: now.toISOString(), endsAt: ends.toISOString(), autoRenew: true, amount: 0 };
+    user.pendingExpiryPrompt = false;
+    if (newPlan.monthlyPoints === null) user.monthlyPoints = null;
+    else if (oldPlan.monthlyPoints !== null && newPlan.monthlyPoints > oldPlan.monthlyPoints) {
+      const diff = newPlan.monthlyPoints - oldPlan.monthlyPoints;
+      user.monthlyPoints = (user.monthlyPoints || 0) + diff;
+      logPoints(user, diff, 'tier_upgrade', '升級' + TIERS[tier] + '補每月點數差額');
+    }
+    adminLog('subscription', user.nickname + ' 開始' + TIERS[tier] + '免費試用（' + (billing === 'yearly' ? '年繳' : '月繳') + '）');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+  }
+  if (route === '/api/subscribe/cancel-renewal' || route === '/api/subscribe/resume-renewal') {
+    const user = needUser(); if (!user) return;
+    if (!user.subscription) return sendJson(res, 400, { ok: false, error: '目前沒有訂閱。' });
+    user.subscription.autoRenew = route.endsWith('resume-renewal');
+    adminLog('subscription', user.nickname + (user.subscription.autoRenew ? ' 恢復自動續訂' : ' 取消自動續訂（權益保留到 ' + user.subscription.endsAt + '）'));
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+  }
+  if (route === '/api/expiry/answer') {
+    const user = needUser(); if (!user) return;
+    if (body.wantMembership) {
+      const tier = Number(body.tier);
+      adminLog('subscription', user.nickname + ' 效期到期後選擇繼續會員（方案：' + (TIERS[tier] || '未選') + '），待付款（付款功能尚未開放）');
+      user.pendingPaymentTier = Number.isInteger(tier) ? tier : null;
+    } else {
+      adminLog('subscription', user.nickname + ' 效期到期後選擇不要會員，維持普通會員');
+    }
+    user.pendingExpiryPrompt = false;
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, user: publicUser(user), message: body.wantMembership ? '已記錄你的選擇。付款功能尚未開放，開放後即可完成付款開通。' : '已維持普通會員，額外點數保留。' });
+  }
+
+  /* ----- admin ----- */
+  if (route === '/api/admin/status' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, activated: !!db.admin.passwordHash });
+  }
+  if (route === '/api/admin/activate') {
+    if (db.admin.passwordHash) return sendJson(res, 400, { ok: false, error: '總管理員後台已經啟用過了，請直接登入。' });
+    const account = String(body.account || '').trim().toLowerCase();
+    const expectAccount = String(process.env.ADMIN_ACCOUNT || '').trim().toLowerCase();
+    const expectCode = process.env.ADMIN_ACTIVATION_CODE || '';
+    if (!expectAccount || !expectCode) return sendJson(res, 503, { ok: false, error: '站長需先在環境變數設定 ADMIN_ACCOUNT 與 ADMIN_ACTIVATION_CODE。' });
+    if (account !== expectAccount || String(body.activationCode || '') !== expectCode) {
+      return sendJson(res, 401, { ok: false, error: '總管理員帳號或啟用碼不正確。' });
+    }
+    const password = String(body.password || '');
+    if (password.length < 8) return sendJson(res, 400, { ok: false, error: '總管理員密碼至少 8 個字。' });
+    db.admin.passwordHash = hashPassword(password);
+    adminLog('admin', '總管理員後台首次啟用');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'admin' }, 12 * 3600 * 1000) });
+  }
+  if (route === '/api/admin/login') {
+    if (rateLimited(ip, 'admin-login', 10, 10 * 60 * 1000)) return sendJson(res, 429, { ok: false, error: '嘗試次數太多，請稍後再試。' });
+    const account = String(body.account || '').trim().toLowerCase();
+    const expectAccount = String(process.env.ADMIN_ACCOUNT || '').trim().toLowerCase();
+    if (!db.admin.passwordHash) return sendJson(res, 400, { ok: false, error: '總管理員後台尚未啟用，請先完成首次啟用。' });
+    if (account !== expectAccount || !verifyPassword(String(body.password || ''), db.admin.passwordHash)) {
+      return sendJson(res, 401, { ok: false, error: '總管理員帳號或密碼不正確。' });
+    }
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'admin' }, 12 * 3600 * 1000), account: expectAccount });
+  }
+  if (route === '/api/admin/overview' && req.method === 'GET') {
+    if (!needAdmin()) return;
+    db.users.forEach(u => { refillMonthly(u); checkExpiry(u); });
+    const tierCounts = [0, 0, 0, 0, 0];
+    db.users.forEach(u => tierCounts[u.tier]++);
+    return sendJson(res, 200, {
+      ok: true, userCount: db.users.length, tierCounts,
+      conversationCount: db.conversations.length,
+      officialCodeUsed: db.settings.officialCodeUsed,
+      emailConfigured: emailConfigured(), aiConfigured: aiConfigured(),
+      recentUsers: db.users.slice(-10).reverse().map(u => ({ nickname: u.nickname, email: u.email, tierName: TIERS[u.tier], createdAt: u.createdAt })),
+    });
+  }
+  if (route === '/api/admin/users' && req.method === 'GET') {
+    if (!needAdmin()) return;
+    const q = (url.searchParams.get('q') || '').toLowerCase();
+    const list = db.users
+      .filter(u => !q || u.nickname.toLowerCase().includes(q) || u.email.includes(q))
+      .map(u => ({ ...publicUser(u), shareCode: u.shareCode }));
+    return sendJson(res, 200, { ok: true, users: list });
+  }
+  if (route === '/api/admin/users/adjust-tier') {
+    if (!needAdmin()) return;
+    const user = db.users.find(u => u.id === body.userId);
+    if (!user) return sendJson(res, 404, { ok: false, error: '找不到這個帳號。' });
+    checkExpiry(user);
+    const newTier = Number(body.newTier);
+    if (!Number.isInteger(newTier) || newTier < 0 || newTier > 4) return sendJson(res, 400, { ok: false, error: '請選擇等級。' });
+    const isPaidOrTrial = user.tierSource === 'paid' || user.tierSource === 'trial' || (user.subscription && user.subscription.status === 'trial');
+    if (isPaidOrTrial && newTier <= user.tier) {
+      return sendJson(res, 400, { ok: false, error: '付費／試用中的會員只能往更高的等級調，不能平調或往下調。' });
+    }
+    const oldTier = user.tier;
+    if (isPaidOrTrial && newTier > oldTier) {
+      const refund = user.tierSource === 'trial' ? 0 : (planOf(oldTier).price || 0);
+      adminLog('refund', user.nickname + ' 由管理員從' + TIERS[oldTier] + '調升至' + TIERS[newTier] + '，原付費退還 NT$' + refund + (refund === 0 ? '（試用中，無需退款）' : ''));
+    }
+    const oldPlan = planOf(oldTier), newPlan = planOf(newTier);
+    user.tier = newTier;
+    user.tierSource = newTier === 0 ? 'free' : 'admin';
+    user.subscription = null;
+    if (body.permanent) user.adminTerm = { permanent: true, expiresAt: null };
+    else if (body.expiresAt) user.adminTerm = { permanent: false, expiresAt: new Date(body.expiresAt).toISOString() };
+    else user.adminTerm = newTier === 0 ? null : { permanent: true, expiresAt: null };
+    user.pendingExpiryPrompt = false;
+    if (newPlan.monthlyPoints === null) user.monthlyPoints = null;
+    else if (oldPlan.monthlyPoints !== null && newPlan.monthlyPoints > oldPlan.monthlyPoints) {
+      const diff = newPlan.monthlyPoints - oldPlan.monthlyPoints;
+      user.monthlyPoints = (user.monthlyPoints || 0) + diff;
+      logPoints(user, diff, 'tier_upgrade', '管理員調升' + TIERS[newTier] + '補每月點數差額');
+    } else if (user.monthlyPoints === null) user.monthlyPoints = newPlan.monthlyPoints;
+    adminLog('tier_adjust', user.nickname + '：' + TIERS[oldTier] + ' → ' + TIERS[newTier] + '（' + (user.adminTerm ? (user.adminTerm.permanent ? '永久' : '到 ' + user.adminTerm.expiresAt) : '無效期') + '）');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+  }
+  if (route === '/api/admin/users/reset-trial') {
+    if (!needAdmin()) return;
+    const user = db.users.find(u => u.id === body.userId);
+    if (!user) return sendJson(res, 404, { ok: false, error: '找不到這個帳號。' });
+    user.trialUsed = false;
+    adminLog('admin', '重置 ' + user.nickname + ' 的免費試用資格');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, user: publicUser(user) });
+  }
+  if (route === '/api/admin/users/delete') {
+    if (!needAdmin()) return;
+    const user = db.users.find(u => u.id === body.userId);
+    if (!user) return sendJson(res, 404, { ok: false, error: '找不到這個帳號。' });
+    db.users = db.users.filter(u => u.id !== user.id);
+    db.conversations = db.conversations.filter(c => c.userId !== user.id);
+    db.pointTransactions = db.pointTransactions.filter(t => t.userId !== user.id);
+    adminLog('admin', '刪除帳號 ' + user.nickname + '（' + user.email + '）');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true });
+  }
+  if (route === '/api/admin/settings' && req.method === 'GET') {
+    if (!needAdmin()) return;
+    return sendJson(res, 200, { ok: true, settings: db.settings, emailConfigured: emailConfigured(), aiConfigured: aiConfigured() });
+  }
+  if (route === '/api/admin/settings/update') {
+    if (!needAdmin()) return;
+    const s = body.settings || {};
+    if (Array.isArray(s.plans) && s.plans.length === 5) {
+      s.plans.forEach((p, i) => {
+        if (Number.isFinite(Number(p.price)) && Number(p.price) >= 0) db.settings.plans[i].price = Number(p.price);
+        if (p.monthlyPoints === null || p.monthlyPoints === '') db.settings.plans[i].monthlyPoints = i === 4 ? null : db.settings.plans[i].monthlyPoints;
+        else if (Number.isFinite(Number(p.monthlyPoints)) && Number(p.monthlyPoints) >= 0) db.settings.plans[i].monthlyPoints = Number(p.monthlyPoints);
+      });
+    }
+    if (s.modelCosts) for (const k of Object.keys(MODELS)) {
+      if (Number.isFinite(Number(s.modelCosts[k])) && Number(s.modelCosts[k]) >= 0) db.settings.modelCosts[k] = Number(s.modelCosts[k]);
+    }
+    if (Number.isFinite(Number(s.referralReward))) db.settings.referralReward = Number(s.referralReward);
+    if (Number.isFinite(Number(s.referralCap))) db.settings.referralCap = Number(s.referralCap);
+    if (typeof s.officialCode === 'string' && s.officialCode.trim()) db.settings.officialCode = s.officialCode.trim().toUpperCase();
+    if (Number.isFinite(Number(s.officialCodeLimit))) db.settings.officialCodeLimit = Number(s.officialCodeLimit);
+    adminLog('pricing', '更新定價／點數／邀請設定');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, settings: db.settings });
+  }
+  if (route === '/api/admin/email/test') {
+    if (!needAdmin()) return;
+    const to = String(body.to || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(to)) return sendJson(res, 400, { ok: false, error: '請輸入正確的 email。' });
+    if (!emailConfigured()) return sendJson(res, 503, { ok: false, error: '寄信尚未設定：請先設定環境變數 GAS_WEBHOOK_URL 與 GAS_SHARED_SECRET，並部署 gas/Code.gs。' });
+    const sent = await sendEmail(to, 'PIPI AI 寄信測試', '這是 PIPI AI 的測試信，收到代表寄信設定成功，註冊與驗證碼登入可以開放了。');
+    adminLog('admin', '寄送測試信到 ' + to + '：' + (sent.ok ? '成功' : '失敗'));
+    saveDb();
+    return sendJson(res, sent.ok ? 200 : 502, sent.ok
+      ? { ok: true, remainingQuota: sent.remainingQuota }
+      : { ok: false, error: '測試信寄送失敗，請檢查 GAS 部署網址、共用密鑰與授權。' });
+  }
+  if (route === '/api/admin/logs' && req.method === 'GET') {
+    if (!needAdmin()) return;
+    return sendJson(res, 200, {
+      ok: true,
+      adminLogs: db.adminLogs.slice(0, 200),
+      pointTransactions: db.pointTransactions.slice(0, 200),
+      referrals: db.referrals.slice(0, 200),
+    });
+  }
+  if (route === '/api/admin/change-password') {
+    if (!needAdmin()) return;
+    if (!verifyPassword(String(body.currentPassword || ''), db.admin.passwordHash)) {
+      return sendJson(res, 401, { ok: false, error: '目前密碼不正確。' });
+    }
+    const next = String(body.newPassword || '');
+    if (next.length < 8) return sendJson(res, 400, { ok: false, error: '新密碼至少 8 個字。' });
+    db.admin.passwordHash = hashPassword(next);
+    db.sessionSecret = crypto.randomBytes(32).toString('hex'); // invalidate other sessions
+    adminLog('admin', '更改總管理員密碼');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, token: signToken({ kind: 'admin' }, 12 * 3600 * 1000) });
+  }
+
+  return sendJson(res, 404, { ok: false, error: '找不到這個功能。' });
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+function serveStatic(req, res, url) {
+  let filePath = url.pathname === '/' ? '/index.html' : url.pathname;
+  filePath = path.normalize(path.join(PUBLIC_DIR, filePath));
+  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end('Forbidden'); }
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+    res.end(data);
+  });
+}
+
+loadDb();
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname.startsWith('/api/')) {
+    handleApi(req, res, url).catch(() => sendJson(res, 500, { ok: false, error: '伺服器發生錯誤，請稍後再試。' }));
+  } else serveStatic(req, res, url);
+});
+server.listen(PORT, () => console.log('PIPI AI running at http://localhost:' + PORT));

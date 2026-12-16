@@ -1,0 +1,371 @@
+'use strict';
+const $ = id => document.getElementById(id);
+let token = localStorage.getItem('pipi_token') || '';
+let adminToken = sessionStorage.getItem('pipi_admin_token') || '';
+let me = null, plansData = null, billing = 'monthly';
+let regToken = '', regEmail = '', hasInvite = false, inviteCode = '';
+let currentConv = '';
+
+async function api(path, body, useAdmin) {
+  const headers = { 'Content-Type': 'application/json' };
+  const t = useAdmin ? adminToken : token;
+  if (t) headers.Authorization = 'Bearer ' + t;
+  const res = await fetch(path, { method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.error || '發生錯誤，請稍後再試。');
+  return data;
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function fmt(n) { return n === null || n === undefined ? '無限制' : Number(n).toLocaleString('zh-TW'); }
+
+/* ---------- plans ---------- */
+async function loadPlans() {
+  plansData = await api('/api/plans');
+  renderPlans(); renderModels();
+  if (!plansData.emailConfigured) {
+    $('emailNotice').hidden = false;
+    $('emailNotice').textContent = '寄信服務設定中，新帳號註冊暫時停用，驗證碼不會顯示在畫面上。站長完成 Google 寄信設定並寄測試信成功後，註冊就會開放；已經有帳號的人請點上方「登入」用密碼登入。';
+    $('regSendCode').disabled = true;
+    $('regSendCode').textContent = '寄信服務設定中，註冊暫時停用';
+  }
+}
+function renderPlans() {
+  if (!plansData) return;
+  $('plansBox').innerHTML = plansData.tiers.map(p => {
+    const price = billing === 'yearly' ? p.yearlyPrice : p.price;
+    const current = me && me.tier === p.tier;
+    const btn = p.tier === 0 ? '<p class="hint">免費</p>'
+      : current ? '<p class="hint">目前方案</p>'
+      : me ? `<button class="primary" data-trial="${p.tier}">開始免費試用</button>`
+      : '<p class="hint">登入後可開始免費試用</p>';
+    return `<div class="plan ${current ? 'current' : ''}"><h3>${esc(p.name)}會員</h3>
+      <div class="price">NT$${fmt(price)}</div><p class="hint">${billing === 'yearly' ? '／年' : '／月'}${p.tier ? '，首月免費' : ''}</p>
+      <p>每月點數：${fmt(p.monthlyPoints)}</p>${btn}</div>`;
+  }).join('');
+  document.querySelectorAll('[data-trial]').forEach(b => b.onclick = async () => {
+    $('planError').textContent = '';
+    try {
+      const r = await api('/api/subscribe/start-trial', { tier: Number(b.dataset.trial), billing });
+      me = r.user; renderApp(); renderPlans(); renderModels();
+      alert('免費試用開始！權益到 ' + new Date(me.subscription.endsAt).toLocaleDateString('zh-TW') + '，隨時可以取消自動續訂。');
+    } catch (e) { $('planError').textContent = e.message; }
+  });
+}
+function renderModels() {
+  if (!plansData) return;
+  $('modelSelect').innerHTML = plansData.models.map(m => {
+    const locked = me && me.tier < m.minTier;
+    return `<option value="${m.key}" ${locked ? 'disabled' : ''}>${esc(m.name)}（${m.cost} 點）${locked ? '— ' + esc(m.minTierName) + '以上' : ''}</option>`;
+  }).join('');
+}
+$('billMonthly').onclick = () => { billing = 'monthly'; $('billMonthly').classList.add('active'); $('billYearly').classList.remove('active'); renderPlans(); };
+$('billYearly').onclick = () => { billing = 'yearly'; $('billYearly').classList.add('active'); $('billMonthly').classList.remove('active'); renderPlans(); };
+
+/* ---------- auth tabs ---------- */
+$('tabRegister').onclick = () => { $('registerBox').hidden = false; $('loginBox').hidden = true; $('tabRegister').classList.add('active'); $('tabLogin').classList.remove('active'); };
+$('tabLogin').onclick = () => { $('registerBox').hidden = true; $('loginBox').hidden = false; $('tabLogin').classList.add('active'); $('tabRegister').classList.remove('active'); };
+$('tabLoginPassword').onclick = () => { $('loginPasswordBox').hidden = false; $('loginCodeBox').hidden = true; $('tabLoginPassword').classList.add('active'); $('tabLoginCode').classList.remove('active'); };
+$('tabLoginCode').onclick = () => { $('loginPasswordBox').hidden = true; $('loginCodeBox').hidden = false; $('tabLoginCode').classList.add('active'); $('tabLoginPassword').classList.remove('active'); };
+
+function regStep(n) {
+  [1, 2, 3, 4, 5].forEach(i => { $('regStep' + i).hidden = i !== n; });
+  [...$('regSteps').children].forEach((li, i) => li.classList.toggle('on', i === n - 1));
+}
+$('regSendCode').onclick = async () => {
+  $('authError').textContent = '';
+  regEmail = $('regEmail').value.trim();
+  try { await api('/api/register/request-code', { email: regEmail }); regStep(2); }
+  catch (e) { $('authError').textContent = e.message; }
+};
+$('regResend').onclick = () => $('regSendCode').click();
+$('regVerify').onclick = async () => {
+  $('authError').textContent = '';
+  try {
+    const r = await api('/api/register/verify-code', { email: regEmail, code: $('regCode').value.trim() });
+    regToken = r.regToken; regStep(3);
+  } catch (e) { $('authError').textContent = e.message; }
+};
+$('inviteYes').onclick = () => { $('inviteInputBox').hidden = false; };
+$('inviteNo').onclick = () => { hasInvite = false; inviteCode = ''; regStep(4); };
+$('inviteConfirm').onclick = async () => {
+  $('authError').textContent = '';
+  inviteCode = $('inviteCode').value.trim();
+  try { await api('/api/register/validate-invite', { regToken, inviteCode }); hasInvite = true; regStep(4); }
+  catch (e) { $('authError').textContent = e.message; }
+};
+$('regToPassword').onclick = () => {
+  if (!$('regNickname').value.trim() || !$('regAiName').value.trim()) { $('authError').textContent = '請填暱稱和 AI 名稱。'; return; }
+  $('authError').textContent = ''; regStep(5);
+};
+$('regComplete').onclick = async () => {
+  $('authError').textContent = '';
+  try {
+    const r = await api('/api/register/complete', {
+      regToken, nickname: $('regNickname').value.trim(), aiName: $('regAiName').value.trim(),
+      password: $('regPassword').value, hasInvite, inviteCode,
+    });
+    token = r.token; localStorage.setItem('pipi_token', token); me = r.user;
+    await afterLogin();
+  } catch (e) { $('authError').textContent = e.message; }
+};
+$('loginBtn').onclick = async () => {
+  $('authError').textContent = '';
+  try {
+    const r = await api('/api/login/password', { email: $('loginEmail').value.trim(), password: $('loginPassword').value });
+    token = r.token; localStorage.setItem('pipi_token', token); me = r.user;
+    await afterLogin();
+  } catch (e) { $('authError').textContent = e.message; }
+};
+$('loginSendCode').onclick = async () => {
+  $('authError').textContent = '';
+  try { const r = await api('/api/login/request-code', { email: $('loginEmail').value.trim() }); alert(r.message || '驗證碼已寄出。'); }
+  catch (e) { $('authError').textContent = e.message; }
+};
+$('loginCodeBtn').onclick = async () => {
+  $('authError').textContent = '';
+  try {
+    const r = await api('/api/login/verify-code', { email: $('loginEmail').value.trim(), code: $('loginCode').value.trim() });
+    token = r.token; localStorage.setItem('pipi_token', token); me = r.user;
+    await afterLogin();
+  } catch (e) { $('authError').textContent = e.message; }
+};
+$('logoutBtn').onclick = () => { token = ''; me = null; localStorage.removeItem('pipi_token'); location.reload(); };
+
+/* ---------- app ---------- */
+async function afterLogin() {
+  const r = await api('/api/me');
+  me = r.user; plansData = r;
+  $('authCard').hidden = true; $('appBox').hidden = false;
+  $('tagline').textContent = me.nickname + '，你好！你的 AI「' + me.aiName + '」在這裡。';
+  renderApp(); renderPlans(); renderModels();
+  await loadConversations(); await loadPoints();
+}
+function renderApp() {
+  if (!me) return;
+  const sub = me.subscription;
+  const subHtml = sub ? `<p>訂閱狀態：${sub.status === 'trial' ? '免費試用中' : esc(sub.status)}，權益到 ${new Date(sub.endsAt).toLocaleDateString('zh-TW')}，
+    自動續訂：${sub.autoRenew ? '開' : '已取消（到期降回普通會員，不扣款）'}
+    ${sub.autoRenew ? '<button class="ghost" id="cancelRenewal">取消自動續訂</button>' : '<button class="ghost" id="resumeRenewal">恢復自動續訂</button>'}</p>` : '';
+  $('profileCard').innerHTML = `<h2>${esc(me.nickname)}（${esc(me.tierName)}會員）</h2>
+    <span class="stat">總點數<br><b>${fmt(me.totalPoints)}</b></span>
+    <span class="stat">每月點數<br><b>${fmt(me.monthlyPoints)}</b></span>
+    <span class="stat">額外點數<br><b>${fmt(me.extraPoints)}</b></span>
+    <p class="hint">每月 1 日補滿每月點數（不累積），額外點數不會消失。</p>${subHtml}`;
+  const cr = $('cancelRenewal'), rr = $('resumeRenewal');
+  if (cr) cr.onclick = async () => { const r = await api('/api/subscribe/cancel-renewal', {}); me = r.user; renderApp(); };
+  if (rr) rr.onclick = async () => { const r = await api('/api/subscribe/resume-renewal', {}); me = r.user; renderApp(); };
+  $('referralCard').innerHTML = `<h2>邀請賺點數</h2>
+    <p>你的分享代碼：<b>${esc(me.shareCode)}</b> <button class="ghost" id="copyCode">一鍵複製</button></p>
+    <p class="hint">朋友註冊時填你的代碼，你們各得 ${fmt(plansData.referralReward)} 點。已邀請 ${me.referralCount}／${plansData.referralCap} 人，已賺 ${fmt(me.referralEarned)} 點。</p>`;
+  $('copyCode').onclick = () => { navigator.clipboard.writeText(me.shareCode); alert('已複製分享代碼'); };
+  const ex = $('expiryCard');
+  if (me.pendingExpiryPrompt) {
+    ex.hidden = false;
+    ex.innerHTML = `<h2>會員效期已到期</h2><p>是否還要會員？</p>
+      <div class="row"><button class="primary" id="expiryYes">要，選方案</button><button class="ghost" id="expiryNo">不要，普通方案就好</button></div>`;
+    $('expiryNo').onclick = async () => { const r = await api('/api/expiry/answer', { wantMembership: false }); me = r.user; renderApp(); alert(r.message); };
+    $('expiryYes').onclick = async () => {
+      const r = await api('/api/expiry/answer', { wantMembership: true });
+      me = r.user; renderApp(); alert(r.message + ' 請在下方會員方案選一個開始。');
+      window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+    };
+  } else ex.hidden = true;
+}
+async function loadPoints() {
+  const r = await api('/api/me/points');
+  $('pointsList').innerHTML = r.transactions.length ? r.transactions.map(t =>
+    `<div class="item"><span>${esc(t.note)}<br><small>${new Date(t.at).toLocaleString('zh-TW')}</small></span>
+     <b class="${t.amount >= 0 ? 'pos' : 'neg'}">${t.amount >= 0 ? '+' : ''}${fmt(t.amount)}</b></div>`).join('')
+    : '<p class="hint">還沒有點數紀錄。</p>';
+}
+async function loadConversations() {
+  const r = await api('/api/conversations');
+  $('convSelect').innerHTML = '<option value="">新對話</option>' + r.conversations.map(c =>
+    `<option value="${c.id}" ${c.id === currentConv ? 'selected' : ''}>${esc(c.title)}</option>`).join('');
+}
+$('convSelect').onchange = async () => {
+  currentConv = $('convSelect').value;
+  $('chatLog').innerHTML = '';
+  if (!currentConv) return;
+  const r = await api('/api/conversations/get', { id: currentConv });
+  r.conversation.messages.forEach(m => addMsg(m.role, m.content));
+};
+$('newConvBtn').onclick = () => { currentConv = ''; $('convSelect').value = ''; $('chatLog').innerHTML = ''; };
+function addMsg(role, text) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + role; div.textContent = text;
+  $('chatLog').appendChild(div);
+  $('chatLog').scrollTop = $('chatLog').scrollHeight;
+}
+async function sendChat() {
+  const message = $('chatInput').value.trim();
+  if (!message) return;
+  $('chatError').textContent = '';
+  $('chatInput').value = '';
+  addMsg('user', message);
+  $('chatSend').disabled = true;
+  try {
+    const r = await api('/api/chat', { message, model: $('modelSelect').value, conversationId: currentConv || undefined });
+    currentConv = r.conversationId; me = r.user;
+    addMsg('assistant', r.reply);
+    renderApp(); renderPlans(); renderModels();
+    await loadConversations(); await loadPoints();
+  } catch (e) { $('chatError').textContent = e.message; }
+  $('chatSend').disabled = false;
+}
+$('chatSend').onclick = sendChat;
+$('chatInput').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
+
+/* ---------- admin ---------- */
+$('adminEntry').onclick = async () => {
+  $('adminBox').hidden = false;
+  const st = await api('/api/admin/status');
+  if (adminToken) return renderAdmin();
+  if (!st.activated) {
+    $('adminBox').innerHTML = `<h2>總管理員首次啟用</h2>
+      <label>總管理員帳號<input id="admAccount"></label>
+      <label>站長啟用碼<input id="admCode"></label>
+      <label>設定總管理員密碼（至少 8 個字）<input id="admPassword" type="password"></label>
+      <button class="primary" id="admActivate">啟用並登入後台</button><p class="error" id="admError"></p>`;
+    $('admActivate').onclick = async () => {
+      try {
+        const r = await api('/api/admin/activate', { account: $('admAccount').value, activationCode: $('admCode').value, password: $('admPassword').value });
+        adminToken = r.token; sessionStorage.setItem('pipi_admin_token', adminToken); renderAdmin();
+      } catch (e) { $('admError').textContent = e.message; }
+    };
+  } else {
+    $('adminBox').innerHTML = `<h2>總管理員登入</h2>
+      <label>總管理員帳號<input id="admAccount"></label>
+      <label>密碼<input id="admPassword" type="password"></label>
+      <button class="primary" id="admLogin">登入後台</button><p class="error" id="admError"></p>`;
+    $('admLogin').onclick = async () => {
+      try {
+        const r = await api('/api/admin/login', { account: $('admAccount').value, password: $('admPassword').value });
+        adminToken = r.token; sessionStorage.setItem('pipi_admin_token', adminToken); renderAdmin();
+      } catch (e) { $('admError').textContent = e.message; }
+    };
+  }
+};
+async function renderAdmin(tab) {
+  tab = tab || 'overview';
+  const tabs = [['overview', '總覽'], ['users', '會員管理'], ['pricing', '定價管理'], ['email', '寄信設定'], ['logs', '紀錄查詢'], ['account', '帳號設定']];
+  $('adminBox').innerHTML = `<h2>總管理員後台</h2>
+    <div class="admin-tabs">${tabs.map(([k, n]) => `<button data-atab="${k}" class="${k === tab ? 'active' : ''}">${n}</button>`).join('')}
+    <button id="admLogout">登出後台</button></div><div id="adminContent">載入中…</div>`;
+  document.querySelectorAll('[data-atab]').forEach(b => b.onclick = () => renderAdmin(b.dataset.atab));
+  $('admLogout').onclick = () => { adminToken = ''; sessionStorage.removeItem('pipi_admin_token'); $('adminBox').hidden = true; };
+  const box = $('adminContent');
+  try {
+    if (tab === 'overview') {
+      const r = await api('/api/admin/overview', null, true);
+      box.innerHTML = `<span class="stat">帳號總數<br><b>${r.userCount}</b></span>
+        <span class="stat">對話數<br><b>${r.conversationCount}</b></span>
+        <span class="stat">官方代碼已用<br><b>${r.officialCodeUsed}</b></span>
+        <p>各等級人數：${r.tierCounts.map((c, i) => ['普通', '一般', '低階', '中階', '高階'][i] + ' ' + c).join('、')}</p>
+        <p>寄信：${r.emailConfigured ? '已設定' : '未設定'}；AI：${r.aiConfigured ? '已設定' : '未設定'}</p>
+        <h3>最近註冊</h3>${r.recentUsers.map(u => `<div class="item"><span>${esc(u.nickname)}（${esc(u.email)}）</span><span>${esc(u.tierName)}</span></div>`).join('') || '<p class="hint">尚無帳號</p>'}`;
+    } else if (tab === 'users') {
+      box.innerHTML = `<div class="row"><input id="admSearch" placeholder="搜尋暱稱或 email" style="flex:1"><button class="ghost" id="admSearchBtn">搜尋</button></div><div id="admUsers"></div>`;
+      const load = async () => {
+        const r = await api('/api/admin/users?q=' + encodeURIComponent($('admSearch').value), null, true);
+        $('admUsers').innerHTML = r.users.length ? `<table><tr><th>暱稱／email</th><th>等級</th><th>點數</th><th>邀請</th><th>操作</th></tr>
+          ${r.users.map(u => `<tr><td>${esc(u.nickname)}<br><small>${esc(u.email)}</small><br><small>AI：${esc(u.aiName)}</small></td>
+            <td>${esc(u.tierName)}<br><small>${u.adminTerm ? (u.adminTerm.permanent ? '永久' : '到 ' + new Date(u.adminTerm.expiresAt).toLocaleDateString('zh-TW')) : ''}${u.subscription ? '試用中' : ''}</small></td>
+            <td>總 ${fmt(u.totalPoints)}<br><small>月 ${fmt(u.monthlyPoints)}／額外 ${fmt(u.extraPoints)}</small></td>
+            <td>${u.referralCount} 人</td>
+            <td><select id="tier-${u.id}">${['普通', '一般', '低階', '中階', '高階'].map((n, i) => `<option value="${i}" ${i === u.tier ? 'selected' : ''}>${n}</option>`).join('')}</select>
+            <label><input type="checkbox" id="perm-${u.id}" style="width:auto"> 永久</label>
+            <input type="date" id="exp-${u.id}">
+            <button class="ghost" data-adjust="${u.id}">調階</button>
+            <button class="ghost" data-reset-trial="${u.id}">重置試用</button>
+            <button class="ghost" data-del="${u.id}">刪除帳號</button></td></tr>`).join('')}</table>`
+          : '<p class="hint">沒有符合的帳號。</p>';
+        document.querySelectorAll('[data-adjust]').forEach(b => b.onclick = async () => {
+          const id = b.dataset.adjust;
+          try {
+            await api('/api/admin/users/adjust-tier', { userId: id, newTier: Number($('tier-' + id).value), permanent: $('perm-' + id).checked, expiresAt: $('exp-' + id).value || null }, true);
+            alert('調階完成'); load();
+          } catch (e) { alert(e.message); }
+        });
+        document.querySelectorAll('[data-reset-trial]').forEach(b => b.onclick = async () => { await api('/api/admin/users/reset-trial', { userId: b.dataset.resetTrial }, true); alert('已重置試用資格'); });
+        document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+          if (!confirm('確定刪除這個帳號？對話和點數都會不見，無法復原。')) return;
+          await api('/api/admin/users/delete', { userId: b.dataset.del }, true); load();
+        });
+      };
+      $('admSearchBtn').onclick = load; load();
+    } else if (tab === 'pricing') {
+      const r = await api('/api/admin/settings', null, true);
+      const s = r.settings;
+      box.innerHTML = `<h3>方案月費與每月點數</h3>
+        ${s.plans.map((p, i) => `<div class="row"><span style="width:60px">${esc(p.tier)}</span>
+          <label style="flex:1">月費 NT$<input id="price-${i}" type="number" value="${p.price}"></label>
+          <label style="flex:1">每月點數<input id="mp-${i}" type="number" value="${p.monthlyPoints ?? ''}" placeholder="空白=無限制（僅高階）"></label></div>`).join('')}
+        <h3>模型扣點</h3>
+        ${Object.entries(s.modelCosts).map(([k, v]) => `<label>${k}<input id="cost-${k}" type="number" value="${v}"></label>`).join('')}
+        <h3>邀請設定</h3>
+        <label>邀請獎勵點數<input id="refReward" type="number" value="${s.referralReward}"></label>
+        <label>分享者上限人數<input id="refCap" type="number" value="${s.referralCap}"></label>
+        <label>官方代碼<input id="offCode" value="${esc(s.officialCode)}"></label>
+        <label>官方代碼可用次數<input id="offLimit" type="number" value="${s.officialCodeLimit}"></label>
+        <p class="hint">官方代碼已使用 ${s.officialCodeUsed} 次。</p>
+        <button class="primary" id="saveSettings">儲存設定</button>`;
+      $('saveSettings').onclick = async () => {
+        const settings = {
+          plans: s.plans.map((p, i) => ({ price: Number($('price-' + i).value), monthlyPoints: $('mp-' + i).value === '' ? null : Number($('mp-' + i).value) })),
+          modelCosts: Object.fromEntries(Object.keys(s.modelCosts).map(k => [k, Number($('cost-' + k).value)])),
+          referralReward: Number($('refReward').value), referralCap: Number($('refCap').value),
+          officialCode: $('offCode').value, officialCodeLimit: Number($('offLimit').value),
+        };
+        await api('/api/admin/settings/update', { settings }, true);
+        alert('已儲存，會員方案頁立即更新'); loadPlans();
+      };
+    } else if (tab === 'email') {
+      const r = await api('/api/admin/settings', null, true);
+      box.innerHTML = `<p>寄信狀態：<b>${r.emailConfigured ? '已設定' : '未設定'}</b>（一般 Gmail 每天最多寄給 100 位收件者）</p>
+        <ol style="line-height:2">
+          <li>到 <a href="https://script.google.com" target="_blank" rel="noopener" style="color:#ffb066">Google Apps Script</a> 新增專案</li>
+          <li>把專案裡的 gas/Code.gs 內容整段貼上</li>
+          <li>左邊齒輪「專案設定」→「指令碼屬性」新增屬性 PIPI_EMAIL_SECRET，值填你環境變數 GAS_SHARED_SECRET 的同一組密鑰</li>
+          <li>右上角「部署」→「新增部署作業」→ 類型選「網頁應用程式」，執行身分選「我」，誰可以存取選「任何人」</li>
+          <li>授權後複製結尾 /exec 的網址，設為環境變數 GAS_WEBHOOK_URL，重新啟動伺服器</li>
+          <li>回來這裡寄測試信，成功後註冊與驗證碼登入自動開放</li>
+        </ol>
+        <label>測試信收件 email<input id="testEmail" type="email"></label>
+        <button class="primary" id="sendTest">寄送測試信</button><p class="error" id="testResult"></p>`;
+      $('sendTest').onclick = async () => {
+        try {
+          const r2 = await api('/api/admin/email/test', { to: $('testEmail').value }, true);
+          $('testResult').style.color = '#9fe08a';
+          $('testResult').textContent = '測試信已寄出' + (r2.remainingQuota !== undefined ? '，今日剩餘額度約 ' + r2.remainingQuota + ' 封' : '') + '，請去信箱確認。';
+        } catch (e) { $('testResult').style.color = ''; $('testResult').textContent = e.message; }
+      };
+    } else if (tab === 'logs') {
+      const r = await api('/api/admin/logs', null, true);
+      box.innerHTML = `<h3>後台紀錄（調階／退款／改價／訂閱）</h3>
+        ${r.adminLogs.map(l => `<div class="item"><span>${esc(l.detail)}</span><small>${new Date(l.at).toLocaleString('zh-TW')}</small></div>`).join('') || '<p class="hint">尚無紀錄</p>'}
+        <h3>點數紀錄</h3>
+        ${r.pointTransactions.slice(0, 50).map(t => `<div class="item"><span>${esc(t.nickname)}：${esc(t.note)}</span><b class="${t.amount >= 0 ? 'pos' : 'neg'}">${t.amount >= 0 ? '+' : ''}${fmt(t.amount)}</b></div>`).join('') || '<p class="hint">尚無紀錄</p>'}
+        <h3>邀請紀錄</h3>
+        ${r.referrals.map(x => `<div class="item"><span>${x.type === 'official' ? '官方代碼' : esc(x.sharer) + ' 邀請'} → ${esc(x.invitee)}</span><small>${new Date(x.at).toLocaleString('zh-TW')}</small></div>`).join('') || '<p class="hint">尚無紀錄</p>'}`;
+    } else if (tab === 'account') {
+      box.innerHTML = `<h3>更改總管理員密碼</h3>
+        <label>目前密碼<input id="curPw" type="password"></label>
+        <label>新密碼（至少 8 個字）<input id="newPw" type="password"></label>
+        <button class="primary" id="changePw">更改密碼</button><p class="error" id="pwResult"></p>`;
+      $('changePw').onclick = async () => {
+        try {
+          const r = await api('/api/admin/change-password', { currentPassword: $('curPw').value, newPassword: $('newPw').value }, true);
+          adminToken = r.token; sessionStorage.setItem('pipi_admin_token', adminToken);
+          $('pwResult').style.color = '#9fe08a'; $('pwResult').textContent = '密碼已更改，其他裝置的後台登入已失效。';
+        } catch (e) { $('pwResult').style.color = ''; $('pwResult').textContent = e.message; }
+      };
+    }
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
+
+/* ---------- init ---------- */
+(async () => {
+  await loadPlans();
+  if (token) { try { await afterLogin(); } catch { token = ''; localStorage.removeItem('pipi_token'); } }
+})();
