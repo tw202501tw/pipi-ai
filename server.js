@@ -48,8 +48,9 @@ function defaultSettings() {
       ecpay: { merchantId: '', hashKey: '', hashIv: '' },
     },
     email: { // verification-code channels; secrets server-side only, masked in admin UI
-      order: ['brevo', 'gmail', 'gas'], // Brevo 300/day -> Gmail SMTP ~500/day -> GAS 100/day
+      order: ['brevo', 'mailjet', 'gmail', 'gas'], // Brevo 300 -> Mailjet 200 -> Gmail ~500 -> GAS 100 (total ~1100/day)
       brevo: { enabled: true, apiKey: '', senderEmail: '', senderName: 'PIPI AI' },
+      mailjet: { enabled: true, apiKey: '', secretKey: '', senderEmail: '', senderName: 'PIPI AI' },
       gmail: { enabled: true, user: '', appPassword: '', senderName: 'PIPI AI', port: 465 },
       gas: { enabled: true, webhookUrl: '', sharedSecret: '' },
     },
@@ -68,7 +69,7 @@ function defaultDb() {
   return {
     settings: defaultSettings(),
     users: [], conversations: [], pointTransactions: [], referrals: [], paymentOrders: [],
-    codes: [], adminLogs: [], emailUsage: { date: null, brevo: 0, gmail: 0, gas: 0 },
+    codes: [], adminLogs: [], emailUsage: { date: null, brevo: 0, mailjet: 0, gmail: 0, gas: 0 },
     admin: { passwordHash: null },
     sessionSecret: crypto.randomBytes(32).toString('hex'),
   };
@@ -88,8 +89,8 @@ function loadDb() {
   for (const g of ['newebpay', 'ecpay']) db.settings.payment[g] = Object.assign({ merchantId: '', hashKey: '', hashIv: '' }, db.settings.payment[g] || {});
   const de = defaultSettings().email;
   db.settings.email = Object.assign(de, db.settings.email || {});
-  for (const ch of ['brevo', 'gmail', 'gas']) db.settings.email[ch] = Object.assign(de[ch], db.settings.email[ch] || {});
-  if (!db.emailUsage) db.emailUsage = { date: null, brevo: 0, gmail: 0, gas: 0 };
+  for (const ch of ['brevo', 'mailjet', 'gmail', 'gas']) db.settings.email[ch] = Object.assign(de[ch], db.settings.email[ch] || {});
+  if (!db.emailUsage) db.emailUsage = { date: null, brevo: 0, mailjet: 0, gmail: 0, gas: 0 };
   saveDb();
 }
 let saveTimer = null;
@@ -261,13 +262,17 @@ function adminLog(type, detail) {
   if (db.adminLogs.length > 2000) db.adminLogs.length = 2000;
 }
 
-/* ---------- email: Brevo -> Gmail SMTP -> GAS (free quota stacking) ---------- */
+/* ---------- email: Brevo -> Mailjet -> Gmail SMTP -> GAS (free quota stacking) ---------- */
 function emailCfg() {
   const e = JSON.parse(JSON.stringify(db.settings.email));
   // environment variables override / fill blanks (secrets need not live in db.json)
   if (process.env.BREVO_API_KEY) e.brevo.apiKey = process.env.BREVO_API_KEY;
   if (process.env.BREVO_SENDER_EMAIL) e.brevo.senderEmail = process.env.BREVO_SENDER_EMAIL;
   if (process.env.BREVO_SENDER_NAME) e.brevo.senderName = process.env.BREVO_SENDER_NAME;
+  if (process.env.MAILJET_API_KEY) e.mailjet.apiKey = process.env.MAILJET_API_KEY;
+  if (process.env.MAILJET_SECRET_KEY) e.mailjet.secretKey = process.env.MAILJET_SECRET_KEY;
+  if (process.env.MAILJET_SENDER_EMAIL) e.mailjet.senderEmail = process.env.MAILJET_SENDER_EMAIL;
+  if (process.env.MAILJET_SENDER_NAME) e.mailjet.senderName = process.env.MAILJET_SENDER_NAME;
   if (process.env.GMAIL_SMTP_USER) e.gmail.user = process.env.GMAIL_SMTP_USER;
   if (process.env.GMAIL_APP_PASSWORD) e.gmail.appPassword = process.env.GMAIL_APP_PASSWORD;
   if (process.env.GMAIL_SMTP_PORT) e.gmail.port = Number(process.env.GMAIL_SMTP_PORT);
@@ -278,7 +283,7 @@ function emailCfg() {
 function emailConfigured() { return mailer.anyConfigured(emailCfg()); }
 function emailUsageToday() {
   const today = taipeiDateKey();
-  if (db.emailUsage.date !== today) db.emailUsage = { date: today, brevo: 0, gmail: 0, gas: 0 };
+  if (db.emailUsage.date !== today) db.emailUsage = { date: today, brevo: 0, mailjet: 0, gmail: 0, gas: 0 };
   return db.emailUsage;
 }
 async function sendEmail(to, subject, body, opts) {
@@ -293,6 +298,7 @@ function emailAdminView() {
     configured: emailConfigured(), order: mailer.order(cfg),
     channels: mailer.usageView(cfg, emailUsageToday()),
     brevo: { enabled: cfg.brevo.enabled !== false, senderEmail: cfg.brevo.senderEmail, senderName: cfg.brevo.senderName, hasApiKey: !!cfg.brevo.apiKey },
+    mailjet: { enabled: cfg.mailjet.enabled !== false, senderEmail: cfg.mailjet.senderEmail, senderName: cfg.mailjet.senderName, hasApiKey: !!cfg.mailjet.apiKey, hasSecretKey: !!cfg.mailjet.secretKey },
     gmail: { enabled: cfg.gmail.enabled !== false, user: cfg.gmail.user, senderName: cfg.gmail.senderName, port: cfg.gmail.port, hasAppPassword: !!cfg.gmail.appPassword },
     gas: { enabled: cfg.gas.enabled !== false, webhookUrl: cfg.gas.webhookUrl, hasSharedSecret: !!cfg.gas.sharedSecret },
   };
@@ -301,7 +307,7 @@ function emailAdminView() {
 /* ---------- verification codes ---------- */
 const CODE_TTL = 10 * 60 * 1000, CODE_MAX_ATTEMPTS = 5, CODE_COOLDOWN = 60 * 1000;
 async function requestCode(email, purpose) {
-  if (!emailConfigured()) return { ok: false, status: 503, error: '寄信服務尚未設定，註冊與驗證碼登入暫時停用。站長完成寄信設定（Brevo／Gmail SMTP／Google Apps Script 任一）後就會開放。' };
+  if (!emailConfigured()) return { ok: false, status: 503, error: '寄信服務尚未設定，註冊與驗證碼登入暫時停用。站長完成寄信設定（Brevo／Mailjet／Gmail SMTP／Google Apps Script 任一）後就會開放。' };
   const now = Date.now();
   const recent = db.codes.find(c => c.email === email && c.purpose === purpose && now - c.createdAt < CODE_COOLDOWN);
   if (recent) return { ok: false, status: 429, error: '請等 60 秒後再重新寄送驗證碼。' };
@@ -572,7 +578,7 @@ function plansPayload() {
 function redactedSettings() {
   const s = JSON.parse(JSON.stringify(db.settings));
   for (const g of ['newebpay', 'ecpay']) if (s.payment && s.payment[g]) { s.payment[g].hashKey = ''; s.payment[g].hashIv = ''; }
-  if (s.email) { s.email.brevo.apiKey = ''; s.email.gmail.appPassword = ''; s.email.gas.sharedSecret = ''; }
+  if (s.email) { s.email.brevo.apiKey = ''; s.email.mailjet.apiKey = ''; s.email.mailjet.secretKey = ''; s.email.gmail.appPassword = ''; s.email.gas.sharedSecret = ''; }
   return s;
 }
 async function handleApi(req, res, url) {
@@ -1099,12 +1105,19 @@ async function handleApi(req, res, url) {
   if (route === '/api/admin/email/update') {
     if (!needAdmin()) return;
     const e = db.settings.email;
-    if (Array.isArray(body.order)) e.order = body.order.filter(c => ['brevo', 'gmail', 'gas'].includes(c));
+    if (Array.isArray(body.order)) e.order = body.order.filter(c => ['brevo', 'mailjet', 'gmail', 'gas'].includes(c));
     if (body.brevo) {
       if (typeof body.brevo.enabled === 'boolean') e.brevo.enabled = body.brevo.enabled;
       if (typeof body.brevo.senderEmail === 'string') e.brevo.senderEmail = body.brevo.senderEmail.trim().toLowerCase();
       if (typeof body.brevo.senderName === 'string') e.brevo.senderName = body.brevo.senderName.trim() || 'PIPI AI';
       if (body.brevo.apiKey) e.brevo.apiKey = String(body.brevo.apiKey).trim();
+    }
+    if (body.mailjet) {
+      if (typeof body.mailjet.enabled === 'boolean') e.mailjet.enabled = body.mailjet.enabled;
+      if (typeof body.mailjet.senderEmail === 'string') e.mailjet.senderEmail = body.mailjet.senderEmail.trim().toLowerCase();
+      if (typeof body.mailjet.senderName === 'string') e.mailjet.senderName = body.mailjet.senderName.trim() || 'PIPI AI';
+      if (body.mailjet.apiKey) e.mailjet.apiKey = String(body.mailjet.apiKey).trim();
+      if (body.mailjet.secretKey) e.mailjet.secretKey = String(body.mailjet.secretKey).trim();
     }
     if (body.gmail) {
       if (typeof body.gmail.enabled === 'boolean') e.gmail.enabled = body.gmail.enabled;
@@ -1126,8 +1139,8 @@ async function handleApi(req, res, url) {
     if (!needAdmin()) return;
     const to = String(body.to || '').trim().toLowerCase();
     if (!EMAIL_RE.test(to)) return sendJson(res, 400, { ok: false, error: '請輸入正確的 email。' });
-    const channel = ['brevo', 'gmail', 'gas'].includes(body.channel) ? body.channel : undefined;
-    if (!emailConfigured()) return sendJson(res, 503, { ok: false, error: '寄信尚未設定：請先設定 Brevo、Gmail SMTP 或 Google Apps Script 任一通道。' });
+    const channel = ['brevo', 'mailjet', 'gmail', 'gas'].includes(body.channel) ? body.channel : undefined;
+    if (!emailConfigured()) return sendJson(res, 503, { ok: false, error: '寄信尚未設定：請先設定 Brevo、Mailjet、Gmail SMTP 或 Google Apps Script 任一通道。' });
     if (channel && !mailer.configured(emailCfg(), channel)) return sendJson(res, 503, { ok: false, error: mailer.NAMES[channel] + ' 通道尚未設定或已停用。' });
     const sent = await sendEmail(to, 'PIPI AI 寄信測試', '這是 PIPI AI 的測試信，收到代表寄信設定成功，註冊與驗證碼登入可以開放了。', channel ? { channel } : undefined);
     adminLog('admin', '寄送測試信到 ' + to + '：' + (sent.ok ? '成功（' + mailer.NAMES[sent.channel] + '）' : '失敗'));

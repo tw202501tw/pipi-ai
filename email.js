@@ -1,25 +1,36 @@
 'use strict';
 /* PIPI AI email channels (zero dependencies).
- * Priority default: Brevo (300/day free) -> Gmail SMTP (~500/day) -> GAS (100/day).
+ * Priority default: Brevo (300/day free) -> Mailjet (200/day, 6000/month free)
+ * -> Gmail SMTP (~500/day) -> GAS (100/day). Total ~1100/day free.
  * Secrets are passed in from server settings/env; never hard-code them here.
  */
 const net = require('net');
 const tls = require('tls');
 
-const LIMITS = { brevo: 300, gmail: 500, gas: 100 };
-const NAMES = { brevo: 'Brevo', gmail: 'Gmail SMTP', gas: 'Google Apps Script' };
+const LIMITS = { brevo: 300, mailjet: 200, gmail: 500, gas: 100 };
+const NAMES = { brevo: 'Brevo', mailjet: 'Mailjet', gmail: 'Gmail SMTP', gas: 'Google Apps Script' };
 
 function configured(cfg, ch) {
   if (!cfg || !cfg[ch] || cfg[ch].enabled === false) return false;
   if (ch === 'brevo') return !!(cfg.brevo.apiKey && cfg.brevo.senderEmail);
+  if (ch === 'mailjet') return !!(cfg.mailjet.apiKey && cfg.mailjet.secretKey && cfg.mailjet.senderEmail);
   if (ch === 'gmail') return !!(cfg.gmail.user && cfg.gmail.appPassword);
   if (ch === 'gas') return !!(cfg.gas.webhookUrl && cfg.gas.sharedSecret);
   return false;
 }
 function anyConfigured(cfg) { return Object.keys(LIMITS).some(ch => configured(cfg, ch)); }
 function order(cfg) {
-  const wanted = Array.isArray(cfg && cfg.order) ? cfg.order.filter(c => LIMITS[c]) : [];
-  return [...new Set([...wanted, 'brevo', 'gmail', 'gas'])];
+  const canonical = ['brevo', 'mailjet', 'gmail', 'gas'];
+  const result = [...new Set(Array.isArray(cfg && cfg.order) ? cfg.order.filter(c => LIMITS[c]) : [])];
+  // Insert channels missing from an older saved order at their canonical spot
+  // (e.g. mailjet lands second, not last, for pre-Mailjet databases).
+  canonical.forEach((ch, i) => {
+    if (result.includes(ch)) return;
+    let pos = result.findIndex(c => canonical.indexOf(c) > i);
+    if (pos < 0) pos = result.length;
+    result.splice(pos, 0, ch);
+  });
+  return result;
 }
 
 async function sendBrevo(cfg, to, subject, body, fetchFn) {
@@ -35,6 +46,25 @@ async function sendBrevo(cfg, to, subject, body, fetchFn) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) return { ok: false, error: data.code || data.message || ('HTTP_' + res.status) };
   return { ok: true, messageId: data.messageId };
+}
+async function sendMailjet(cfg, to, subject, body, fetchFn) {
+  const auth = Buffer.from(cfg.mailjet.apiKey + ':' + cfg.mailjet.secretKey).toString('base64');
+  const res = await fetchFn('https://api.mailjet.com/v3.1/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + auth },
+    body: JSON.stringify({ Messages: [{
+      From: { Email: cfg.mailjet.senderEmail, Name: cfg.mailjet.senderName || 'PIPI AI' },
+      To: [{ Email: to }], Subject: subject, TextPart: body,
+    }] }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await res.json().catch(() => ({}));
+  const msg = data && Array.isArray(data.Messages) ? data.Messages[0] : null;
+  if (!res.ok || !msg || msg.Status !== 'success') {
+    const err = msg && Array.isArray(msg.Errors) && msg.Errors[0] ? (msg.Errors[0].ErrorCode || msg.Errors[0].ErrorMessage) : null;
+    return { ok: false, error: err || data.ErrorMessage || ('HTTP_' + res.status) };
+  }
+  return { ok: true, messageId: msg.To && msg.To[0] ? msg.To[0].MessageID : undefined };
 }
 async function sendGas(cfg, to, subject, body, fetchFn) {
   const res = await fetchFn(cfg.gas.webhookUrl, {
@@ -111,7 +141,7 @@ function smtpSend(cfg, to, subject, body) {
 }
 
 /**
- * usage: { date, brevo, gmail, gas } mutated on success (caller persists).
+ * usage: { date, brevo, mailjet, gmail, gas } mutated on success (caller persists).
  * opts: { channel } force one channel (admin test), { fetchFn, smtpFn } for tests.
  */
 async function sendEmail(cfg, usage, to, subject, body, opts = {}) {
@@ -126,6 +156,7 @@ async function sendEmail(cfg, usage, to, subject, body, opts = {}) {
     anyReady = true;
     try {
       const r = ch === 'brevo' ? await sendBrevo(cfg, to, subject, body, fetchFn)
+        : ch === 'mailjet' ? await sendMailjet(cfg, to, subject, body, fetchFn)
         : ch === 'gmail' ? await smtpFn(cfg, to, subject, body)
         : await sendGas(cfg, to, subject, body, fetchFn);
       if (r.ok) {

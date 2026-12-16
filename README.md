@@ -43,6 +43,7 @@ npm start
 | `AI_BASE_URL` | AI API 位址（預設 `https://api.openai.com/v1`） |
 | `MODEL_LITE` / `MODEL_CODER` / `MODEL_PRO` / `MODEL_ULTRA` | 四個 PIPI 模型對應的實際模型名稱 |
 | `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` | Brevo 寄信（免費 300 封/天）；寄件 email 需先在 Brevo 驗證 |
+| `MAILJET_API_KEY` / `MAILJET_SECRET_KEY` / `MAILJET_SENDER_EMAIL` / `MAILJET_SENDER_NAME` | Mailjet 寄信（免費 200 封/天、6,000 封/月）；寄件 email 需先在 Mailjet 驗證 |
 | `GMAIL_SMTP_USER` / `GMAIL_APP_PASSWORD` / `GMAIL_SMTP_PORT` | Gmail SMTP 寄信（約 500 封/天）；應用程式密碼需先開兩步驟驗證，port 465 或 587 |
 | `GAS_WEBHOOK_URL` | Google Apps Script 寄信程式部署後的 /exec 網址（100 封/天） |
 | `GAS_SHARED_SECRET` | GAS 共用密鑰（要跟 Apps Script 指令碼屬性 `PIPI_EMAIL_SECRET` 一模一樣） |
@@ -56,15 +57,16 @@ npm start
 3. 輸入總管理員帳號、啟用碼，並設定你的總管理員密碼（只存雜湊）。
 4. 之後登入後台用帳號 + 密碼即可；啟用碼用過一次就失效，建議從環境變數移除。
 
-## 寄信設定（驗證碼免費額度疊加，合計約 900 封/天）
+## 寄信設定（驗證碼免費額度疊加，合計約 1,100 封/天）
 
-驗證碼有三條免費通道，依序使用 **Brevo（300 封/天）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）**：前一條失敗或今日額度滿，自動換下一條寄，所以三條都設定時每天合計約 900 封。只設定其中一條也可以用。設定方式二選一：總管理員後台「寄信設定」填寫（金鑰只存伺服器、畫面遮罩、後台會顯示今日各通道已寄／剩餘估計，也可逐通道寄測試信），或用環境變數（見上方表格）。未設定任何通道時，新帳號註冊與驗證碼登入停用並顯示說明（既有帳號仍可用密碼登入）。
+驗證碼有四條免費通道，依序使用 **Brevo（300 封/天）→ Mailjet（200 封/天）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）**：前一條失敗或今日額度滿，自動換下一條寄，所以四條都設定時每天合計約 1,100 封。只設定其中一條也可以用。設定方式二選一：總管理員後台「寄信設定」填寫（金鑰只存伺服器、畫面遮罩、後台會顯示今日各通道已寄／剩餘估計，也可逐通道寄測試信），或用環境變數（見上方表格）。未設定任何通道時，新帳號註冊與驗證碼登入停用並顯示說明（既有帳號仍可用密碼登入）。
 
 ### 通道比較
 
 | 通道 | 免費額度 | 需要網域 | 寄件人顯示 | 注意 |
 | --- | --- | --- | --- | --- |
 | Brevo | 300 封/天 | 不用，驗證單一寄件 email | Gmail 寄件人會被改成 @brevosend.com，信底有 Brevo 標誌 | 新帳號需等審核通過才能寄 |
+| Mailjet | 200 封/天、6,000 封/月 | 不用，驗證單一寄件 email | 你的寄件 email（顯示名稱 PIPI AI），信件帶 Mailjet 標誌 | 新帳號可能需等審核通過才能寄 |
 | Gmail SMTP | 約 500 封/天 | 不用 | 你的 Gmail（顯示名稱 PIPI AI） | 需兩步驟驗證＋應用程式密碼；部分雲端主機會封鎖 SMTP 連接埠 |
 | Google Apps Script | 100 封/天 | 不用 | 你的 Gmail（顯示名稱 PIPI AI） | 一般 Gmail 額度固定 100，Workspace 才有 1,500 |
 
@@ -74,6 +76,13 @@ npm start
 2. 左邊 Settings → Senders, domains, IPs → Senders → Add a sender，填寄件 email 與名稱 PIPI AI，到該信箱點驗證連結完成驗證。
 3. 右上角帳號選單 → SMTP & API → API Keys → Generate a new API key，複製金鑰。
 4. 到總管理員後台「寄信設定」填寄件 email、顯示名稱與 API 金鑰（或設環境變數 `BREVO_API_KEY`、`BREVO_SENDER_EMAIL`），按儲存，再用 Brevo 通道寄測試信確認。
+
+### Mailjet 設定步驟（免費 200 封/天、6,000 封/月）
+
+1. 到 [mailjet.com](https://www.mailjet.com) 免費註冊（新帳號可能需等審核通過才能寄信）。
+2. 右上角帳號 → Account settings → Senders & Domains → Add a sender address，填寄件 email，到該信箱點驗證連結完成驗證。
+3. Account settings → REST API → API Key Management，複製 API Key 與 Secret Key（兩把都要，絕對不要外流或 commit 到 GitHub）。
+4. 到總管理員後台「寄信設定」填寄件 email、顯示名稱、API Key 與 Secret Key（或設環境變數 `MAILJET_API_KEY`、`MAILJET_SECRET_KEY`、`MAILJET_SENDER_EMAIL`），按儲存，再用 Mailjet 通道寄測試信確認。
 
 ### Gmail SMTP 設定步驟（免費約 500 封/天）
 
@@ -113,7 +122,7 @@ npm start
 
 - 資料存在 `data/db.json`（已在 `.gitignore` 排除，不會上 GitHub）。適合小規模/測試；**正式上線建議換成資料庫**（PostgreSQL/MySQL/SQLite），並定期備份。
 - 付款：已接藍新 NewebPay 與綠界 ECPay 定期定額（見下方金流章節）；未在後台啟用金流前，試用結束或效期到期選「要會員」只會記錄待付款選擇，不會扣款。
-- 寄信額度：三通道疊加約 900 封/天（Brevo 300＋Gmail SMTP 約 500＋GAS 100），額度以台北時間每日重置估計；實際額度以各服務為準，Brevo 新帳號需審核、Gmail SMTP 可能被主機封鎖。
+- 寄信額度：四通道疊加約 1,100 封/天（Brevo 300＋Mailjet 200＋Gmail SMTP 約 500＋GAS 100；Mailjet 另有每月 6,000 封上限），額度以台北時間每日重置估計；實際額度以各服務為準，Brevo／Mailjet 新帳號可能需審核、Gmail SMTP 可能被主機封鎖。
 - AI 回答品質與費用取決於你接的 AI 服務與模型；點數扣點只是站內計量，跟 AI 服務的實際計費無關。
 - 密碼與驗證碼都雜湊儲存、session 有過期、基本 rate limit、登入失敗統一訊息不洩漏帳號是否存在；但公開上線前仍建議加 HTTPS、備份與更完整的監控。
 
@@ -122,7 +131,7 @@ npm start
 ```
 server.js          後端（API、點數、會員、後台，零依賴）
 payment.js         藍新/綠界金流（定期定額、callback 驗簽、取消、退款）
-email.js           寄驗證碼三通道（Brevo／Gmail SMTP／GAS，自動 fallback）
+email.js           寄驗證碼四通道（Brevo／Mailjet／Gmail SMTP／GAS，自動 fallback）
 docs/payment-inquiry.md  詢問兩家金流客服的文字範本
 test/payment.test.js     金流簽章/加解密測試（node --test）
 test/email.test.js       寄信通道優先序/fallback/額度測試（mock）

@@ -405,7 +405,7 @@ async function renderAdmin(tab) {
     } else if (tab === 'email') {
       const r = await api('/api/admin/email', null, true);
       const chRow = c => `<div class="item"><span>${esc(c.name)}：${c.configured ? '已設定' : (c.enabled ? '未設定' : '已停用')}</span><span>今日已寄 ${c.sentToday}／${c.limit}，剩約 ${c.remainingEstimate} 封</span></div>`;
-      box.innerHTML = `<p>寄信狀態：<b>${r.configured ? '已設定' : '未設定'}</b>。驗證碼依序使用 <b>Brevo（免費 300 封/天）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）</b>，前一條失敗或額度滿自動換下一條，三條都設定合計約 900 封/天。</p>
+      box.innerHTML = `<p>寄信狀態：<b>${r.configured ? '已設定' : '未設定'}</b>。驗證碼依序使用 <b>Brevo（免費 300 封/天）→ Mailjet（免費 200 封/天、6,000 封/月）→ Gmail SMTP（約 500 封/天）→ Google Apps Script（100 封/天）</b>，前一條失敗或額度滿自動換下一條，四條都設定合計約 1,100 封/天。</p>
         ${r.channels.map(chRow).join('')}
         <h3>1. Brevo（免費 300 封/天，不需網域）</h3>
         <ol style="line-height:2">
@@ -418,7 +418,19 @@ async function renderAdmin(tab) {
         <label>寄件 email（已在 Brevo 驗證的）<input id="brevoSender" value="${esc(r.brevo.senderEmail)}"></label>
         <label>寄件顯示名稱<input id="brevoName" value="${esc(r.brevo.senderName)}"></label>
         <label>Brevo API 金鑰<input id="brevoKey" type="password" placeholder="${r.brevo.hasApiKey ? '已設定，留空不改' : ''}"></label>
-        <h3>2. Gmail SMTP（免費約 500 封/天）</h3>
+        <h3>2. Mailjet（免費 200 封/天、6,000 封/月，不需網域）</h3>
+        <ol style="line-height:2">
+          <li>到 <a href="https://www.mailjet.com" target="_blank" rel="noopener" style="color:#ffb066">mailjet.com</a> 免費註冊（新帳號可能需等審核通過才能寄信）</li>
+          <li>右上角帳號 → Account settings → Senders &amp; Domains → Add a sender address，填寄件 email，到該信箱點驗證連結</li>
+          <li>Account settings → REST API → API Key Management，複製 API Key 與 Secret Key 貼到下面（兩把都要，絕對不要外流）</li>
+          <li>注意：免費版信件會帶 Mailjet 標誌，這是正常現象</li>
+        </ol>
+        <label><input type="checkbox" id="mailjetEnabled" style="width:auto" ${r.mailjet.enabled ? 'checked' : ''}> 啟用 Mailjet</label>
+        <label>寄件 email（已在 Mailjet 驗證的）<input id="mailjetSender" value="${esc(r.mailjet.senderEmail)}"></label>
+        <label>寄件顯示名稱<input id="mailjetName" value="${esc(r.mailjet.senderName)}"></label>
+        <label>Mailjet API Key<input id="mailjetApiKey" type="password" placeholder="${r.mailjet.hasApiKey ? '已設定，留空不改' : ''}"></label>
+        <label>Mailjet Secret Key<input id="mailjetSecretKey" type="password" placeholder="${r.mailjet.hasSecretKey ? '已設定，留空不改' : ''}"></label>
+        <h3>3. Gmail SMTP（免費約 500 封/天）</h3>
         <ol style="line-height:2">
           <li>Gmail 帳號先開啟「兩步驟驗證」（Google 帳戶 → 安全性）</li>
           <li>Google 帳戶 → 安全性 → 應用程式密碼，新增一組（名稱填 PIPI AI），複製 16 碼貼到下面，絕對不要外流</li>
@@ -429,7 +441,7 @@ async function renderAdmin(tab) {
         <label>寄件顯示名稱<input id="gmailName" value="${esc(r.gmail.senderName)}"></label>
         <label>連接埠<select id="gmailPort"><option value="465" ${r.gmail.port === 465 ? 'selected' : ''}>465（SSL）</option><option value="587" ${r.gmail.port === 587 ? 'selected' : ''}>587（STARTTLS）</option></select></label>
         <label>應用程式密碼<input id="gmailPw" type="password" placeholder="${r.gmail.hasAppPassword ? '已設定，留空不改' : ''}"></label>
-        <h3>3. Google Apps Script（免費 100 封/天）</h3>
+        <h3>4. Google Apps Script（免費 100 封/天）</h3>
         <ol style="line-height:2">
           <li>到 <a href="https://script.google.com" target="_blank" rel="noopener" style="color:#ffb066">Google Apps Script</a> 新增專案，把專案裡的 gas/Code.gs 整段貼上</li>
           <li>左邊齒輪「專案設定」→「指令碼屬性」新增 PIPI_EMAIL_SECRET，值填一組長隨機密鑰（與下面共用密鑰相同）</li>
@@ -442,11 +454,12 @@ async function renderAdmin(tab) {
         <p class="hint">金鑰與密碼只存在伺服器，畫面不會顯示明文；也可以改用環境變數（見 README）。</p>
         <h3>寄測試信</h3>
         <label>測試信收件 email<input id="testEmail" type="email"></label>
-        <label>測試通道<select id="testChannel"><option value="">自動（依順序）</option><option value="brevo">Brevo</option><option value="gmail">Gmail SMTP</option><option value="gas">Google Apps Script</option></select></label>
+        <label>測試通道<select id="testChannel"><option value="">自動（依順序）</option><option value="brevo">Brevo</option><option value="mailjet">Mailjet</option><option value="gmail">Gmail SMTP</option><option value="gas">Google Apps Script</option></select></label>
         <button class="primary" id="sendTest">寄送測試信</button><p class="error" id="testResult"></p>`;
       $('emailSave').onclick = async () => {
         await api('/api/admin/email/update', {
           brevo: { enabled: $('brevoEnabled').checked, senderEmail: $('brevoSender').value, senderName: $('brevoName').value, apiKey: $('brevoKey').value },
+          mailjet: { enabled: $('mailjetEnabled').checked, senderEmail: $('mailjetSender').value, senderName: $('mailjetName').value, apiKey: $('mailjetApiKey').value, secretKey: $('mailjetSecretKey').value },
           gmail: { enabled: $('gmailEnabled').checked, user: $('gmailUser').value, senderName: $('gmailName').value, port: Number($('gmailPort').value), appPassword: $('gmailPw').value },
           gas: { enabled: $('gasEnabled').checked, webhookUrl: $('gasUrl').value, sharedSecret: $('gasSecret').value },
         }, true);
