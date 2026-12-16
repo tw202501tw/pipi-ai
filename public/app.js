@@ -138,7 +138,7 @@ async function afterLogin() {
   $('authCard').hidden = true; $('appBox').hidden = false;
   $('tagline').textContent = me.nickname + '，你好！你的 AI「' + me.aiName + '」在這裡。';
   renderApp(); renderPlans(); renderModels();
-  await loadConversations(); await loadPoints();
+  await loadConversations(); await loadPoints(); await loadRewards();
 }
 function renderApp() {
   if (!me) return;
@@ -157,7 +157,14 @@ function renderApp() {
   $('referralCard').innerHTML = `<h2>邀請賺點數</h2>
     <p>你的分享代碼：<b>${esc(me.shareCode)}</b> <button class="ghost" id="copyCode">一鍵複製</button></p>
     <p class="hint">朋友註冊時填你的代碼，你們各得 ${fmt(plansData.referralReward)} 點。已邀請 ${me.referralCount}／${plansData.referralCap} 人，已賺 ${fmt(me.referralEarned)} 點。</p>`;
-  $('copyCode').onclick = () => { navigator.clipboard.writeText(me.shareCode); alert('已複製分享代碼'); };
+  $('copyCode').onclick = async () => {
+    await navigator.clipboard.writeText(me.shareCode);
+    try {
+      const r = await api('/api/rewards/claim-newcomer', { task: 'copyCode' });
+      me = r.user; renderApp(); renderRewards(r.rewards); await loadPoints();
+      alert('已複製分享代碼，新手任務 +' + fmt(r.amount) + ' 點！');
+    } catch { alert('已複製分享代碼'); }
+  };
   const ex = $('expiryCard');
   if (me.pendingExpiryPrompt) {
     ex.hidden = false;
@@ -170,6 +177,46 @@ function renderApp() {
       window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
     };
   } else ex.hidden = true;
+}
+async function loadRewards() {
+  if (!me) return;
+  try {
+    const r = await api('/api/rewards');
+    renderRewards(r.rewards);
+  } catch (e) { $('rewardsCard').innerHTML = '<h2>免費賺點數</h2><p class="error">' + esc(e.message) + '</p>'; }
+}
+function renderRewards(rw) {
+  const c = rw.checkin, d = rw.dailyChat;
+  const taskRow = t => `<div class="item"><span>${esc(t.name)}<br><small>獎勵 +${fmt(t.reward)} 額外點數</small></span>
+    ${t.done ? '<span class="hint">已領取</span>'
+      : t.canClaim ? `<button class="primary" data-claim-newcomer="${t.key}">${t.key === 'copyCode' ? '複製並領取' : t.key === 'profile' ? '確認並領取' : '領取'}</button>`
+      : '<span class="hint">未完成</span>'}</div>`;
+  $('rewardsCard').innerHTML = `<h2>免費賺點數</h2>
+    <div class="item"><span>每日簽到（連續 ${c.streak} 天）<br><small>每天 +${fmt(c.reward)} 點，連續第 7 天再加碼 +${fmt(c.streakBonus)} 點${c.bonusToday ? '，今天簽到就有加碼！' : ''}</small></span>
+      ${c.todayDone ? '<span class="hint">今天已簽到</span>' : '<button class="primary" id="checkinBtn">簽到領點數</button>'}</div>
+    <div class="item"><span>每日任務：完成 ${d.target} 則 AI 對話（${d.count}／${d.target}）<br><small>獎勵 +${fmt(d.reward)} 額外點數，每天一次</small></span>
+      ${d.claimed ? '<span class="hint">今天已領取</span>'
+        : d.canClaim ? '<button class="primary" id="claimDailyBtn">領取</button>'
+        : '<span class="hint">未完成</span>'}</div>
+    <h3>新手任務（一次）</h3>
+    ${rw.newcomer.map(taskRow).join('')}
+    <p class="hint">獎勵都是額外點數，不會消失；邀請朋友註冊雙方各得 ${fmt(plansData.referralReward)} 點，見下方邀請區。</p>
+    <p class="error" id="rewardsError"></p>`;
+  const done = async r => { me = r.user; renderApp(); renderRewards(r.rewards); await loadPoints(); alert('領取成功，+' + fmt(r.amount) + ' 額外點數！'); };
+  const fail = e => { $('rewardsError').textContent = e.message; };
+  const cb = $('checkinBtn');
+  if (cb) cb.onclick = async () => { try { await done(await api('/api/rewards/checkin', {})); } catch (e) { fail(e); } };
+  const db = $('claimDailyBtn');
+  if (db) db.onclick = async () => { try { await done(await api('/api/rewards/claim-daily-chat', {})); } catch (e) { fail(e); } };
+  document.querySelectorAll('[data-claim-newcomer]').forEach(b => b.onclick = async () => {
+    const task = b.dataset.claimNewcomer;
+    try {
+      if (task === 'copyCode') await navigator.clipboard.writeText(me.shareCode);
+      const body = { task };
+      if (task === 'profile') { body.nickname = me.nickname; body.aiName = me.aiName; }
+      await done(await api('/api/rewards/claim-newcomer', body));
+    } catch (e) { fail(e); }
+  });
 }
 async function loadPoints() {
   const r = await api('/api/me/points');
@@ -209,7 +256,7 @@ async function sendChat() {
     currentConv = r.conversationId; me = r.user;
     addMsg('assistant', r.reply);
     renderApp(); renderPlans(); renderModels();
-    await loadConversations(); await loadPoints();
+    await loadConversations(); await loadPoints(); await loadRewards();
   } catch (e) { $('chatError').textContent = e.message; }
   $('chatSend').disabled = false;
 }
@@ -309,6 +356,14 @@ async function renderAdmin(tab) {
         <label>官方代碼<input id="offCode" value="${esc(s.officialCode)}"></label>
         <label>官方代碼可用次數<input id="offLimit" type="number" value="${s.officialCodeLimit}"></label>
         <p class="hint">官方代碼已使用 ${s.officialCodeUsed} 次。</p>
+        <h3>免費賺點數獎勵</h3>
+        <label>每日簽到點數<input id="rwCheckin" type="number" value="${s.rewards.checkin}"></label>
+        <label>連續第 7 天加碼點數<input id="rwBonus" type="number" value="${s.rewards.checkinStreakBonus}"></label>
+        <label>每日任務對話則數<input id="rwDailyTarget" type="number" value="${s.rewards.dailyChatTarget}"></label>
+        <label>每日任務獎勵點數<input id="rwDailyReward" type="number" value="${s.rewards.dailyChatReward}"></label>
+        <label>新手任務：第一次對話<input id="rwNewChat" type="number" value="${s.rewards.newcomerFirstChat}"></label>
+        <label>新手任務：確認暱稱／AI 名稱<input id="rwNewProfile" type="number" value="${s.rewards.newcomerProfile}"></label>
+        <label>新手任務：複製分享代碼<input id="rwNewCopy" type="number" value="${s.rewards.newcomerCopyCode}"></label>
         <button class="primary" id="saveSettings">儲存設定</button>`;
       $('saveSettings').onclick = async () => {
         const settings = {
@@ -316,6 +371,12 @@ async function renderAdmin(tab) {
           modelCosts: Object.fromEntries(Object.keys(s.modelCosts).map(k => [k, Number($('cost-' + k).value)])),
           referralReward: Number($('refReward').value), referralCap: Number($('refCap').value),
           officialCode: $('offCode').value, officialCodeLimit: Number($('offLimit').value),
+          rewards: {
+            checkin: Number($('rwCheckin').value), checkinStreakBonus: Number($('rwBonus').value),
+            dailyChatTarget: Number($('rwDailyTarget').value), dailyChatReward: Number($('rwDailyReward').value),
+            newcomerFirstChat: Number($('rwNewChat').value), newcomerProfile: Number($('rwNewProfile').value),
+            newcomerCopyCode: Number($('rwNewCopy').value),
+          },
         };
         await api('/api/admin/settings/update', { settings }, true);
         alert('已儲存，會員方案頁立即更新'); loadPlans();

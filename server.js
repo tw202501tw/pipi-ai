@@ -38,6 +38,15 @@ function defaultSettings() {
     officialCode: 'PIPI-OFFICIAL',
     officialCodeLimit: 100,
     officialCodeUsed: 0,
+    rewards: { // free-points tasks (extra points, never expire)
+      checkin: 500,            // daily check-in
+      checkinStreakBonus: 2000, // extra on every 7th consecutive day
+      dailyChatTarget: 3,      // successful AI chats per day
+      dailyChatReward: 300,
+      newcomerFirstChat: 1000, // one-time
+      newcomerProfile: 500,    // one-time: confirm nickname / AI name
+      newcomerCopyCode: 500,   // one-time: copy own share code
+    },
   };
 }
 function defaultDb() {
@@ -59,6 +68,7 @@ function loadDb() {
   const d = defaultDb();
   for (const k of Object.keys(d)) if (db[k] === undefined) db[k] = d[k];
   db.settings = Object.assign(defaultSettings(), db.settings || {});
+  db.settings.rewards = Object.assign(defaultSettings().rewards, db.settings.rewards || {});
   saveDb();
 }
 let saveTimer = null;
@@ -138,6 +148,61 @@ function refillMonthly(user) {
 function totalPoints(user) {
   if (user.monthlyPoints === null) return null; // unlimited
   return user.monthlyPoints + user.extraPoints;
+}
+
+/* ---------- free-points rewards ---------- */
+function taipeiDateKey(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+}
+function shiftDateKey(key, days) {
+  const [y, m, d] = key.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+function ensureRewards(user) {
+  if (!user.rewards) user.rewards = {};
+  const r = user.rewards;
+  if (!r.dailyChat) r.dailyChat = { date: null, count: 0, claimed: false };
+  if (!r.newcomer) r.newcomer = { firstChat: false, profile: false, copyCode: false };
+  if (typeof r.checkinStreak !== 'number') r.checkinStreak = 0;
+  if (typeof user.successfulChats !== 'number') {
+    // derive from saved conversations for accounts created before this feature
+    user.successfulChats = db.conversations
+      .filter(c => c.userId === user.id)
+      .reduce((n, c) => n + c.messages.filter(m => m.role === 'assistant').length, 0);
+  }
+  return r;
+}
+function grantExtra(user, amount, type, note) {
+  user.extraPoints += amount;
+  logPoints(user, amount, type, note);
+}
+function rewardsState(user) {
+  const r = ensureRewards(user);
+  const today = taipeiDateKey();
+  const cfg = db.settings.rewards;
+  const checkedToday = r.lastCheckinDate === today;
+  const streakAlive = checkedToday || r.lastCheckinDate === shiftDateKey(today, -1);
+  const streak = streakAlive ? r.checkinStreak : 0;
+  const daily = r.dailyChat.date === today ? r.dailyChat : { date: today, count: 0, claimed: false };
+  return {
+    checkin: {
+      todayDone: checkedToday, streak,
+      reward: cfg.checkin, streakBonus: cfg.checkinStreakBonus,
+      nextStreak: checkedToday ? streak : streak + 1,
+      bonusToday: !checkedToday && (streak + 1) % 7 === 0,
+    },
+    dailyChat: {
+      count: Math.min(daily.count, cfg.dailyChatTarget), target: cfg.dailyChatTarget,
+      reward: cfg.dailyChatReward, claimed: daily.claimed,
+      canClaim: !daily.claimed && daily.count >= cfg.dailyChatTarget,
+    },
+    newcomer: [
+      { key: 'firstChat', name: '完成第一次 AI 對話', reward: cfg.newcomerFirstChat, done: r.newcomer.firstChat, canClaim: !r.newcomer.firstChat && user.successfulChats >= 1 },
+      { key: 'profile', name: '確認暱稱與 AI 名稱', reward: cfg.newcomerProfile, done: r.newcomer.profile, canClaim: !r.newcomer.profile },
+      { key: 'copyCode', name: '複製你的分享代碼', reward: cfg.newcomerCopyCode, done: r.newcomer.copyCode, canClaim: !r.newcomer.copyCode },
+    ],
+  };
 }
 
 /* ---------- membership expiry ---------- */
@@ -334,6 +399,7 @@ function plansPayload() {
     aiConfigured: aiConfigured(),
     referralReward: db.settings.referralReward,
     referralCap: db.settings.referralCap,
+    rewards: db.settings.rewards,
   };
 }
 
@@ -394,6 +460,8 @@ async function handleApi(req, res, url) {
       monthlyPoints: planOf(0).monthlyPoints, extraPoints: 0, pointsMonth: taipeiMonthKey(),
       shareCode: shareCodeGen(), referralCount: 0, referralEarned: 0,
       trialUsed: false, subscription: null, adminTerm: null, pendingExpiryPrompt: false,
+      successfulChats: 0,
+      rewards: { lastCheckinDate: null, checkinStreak: 0, dailyChat: { date: null, count: 0, claimed: false }, newcomer: { firstChat: false, profile: false, copyCode: false } },
       createdAt: new Date().toISOString(),
     };
     db.users.push(user);
@@ -488,11 +556,80 @@ async function handleApi(req, res, url) {
       if (remain > 0) user.extraPoints -= remain;
       logPoints(user, -cost, 'chat', model.name + ' 對話扣點');
     }
+    user.successfulChats = (user.successfulChats || 0) + 1;
+    { const r = ensureRewards(user); const today = taipeiDateKey();
+      if (r.dailyChat.date !== today) r.dailyChat = { date: today, count: 0, claimed: false };
+      r.dailyChat.count += 1; }
     conv.messages.push({ role: 'user', content: message, at: new Date().toISOString() });
     conv.messages.push({ role: 'assistant', content: reply, model: modelKey, at: new Date().toISOString() });
     conv.updatedAt = new Date().toISOString();
     saveDbNow();
     return sendJson(res, 200, { ok: true, reply, conversationId: conv.id, user: publicUser(user) });
+  }
+
+  /* ----- free-points rewards ----- */
+  if (route === '/api/rewards' && req.method === 'GET') {
+    const user = needUser(); if (!user) return;
+    return sendJson(res, 200, { ok: true, rewards: rewardsState(user) });
+  }
+  if (route === '/api/rewards/checkin') {
+    const user = needUser(); if (!user) return;
+    const r = ensureRewards(user);
+    const today = taipeiDateKey();
+    if (r.lastCheckinDate === today) return sendJson(res, 400, { ok: false, error: '今天已經簽到過了，明天再來。' });
+    r.checkinStreak = r.lastCheckinDate === shiftDateKey(today, -1) ? r.checkinStreak + 1 : 1;
+    r.lastCheckinDate = today;
+    const cfg = db.settings.rewards;
+    let amount = cfg.checkin;
+    let note = '每日簽到獎勵（連續第 ' + r.checkinStreak + ' 天）';
+    if (r.checkinStreak % 7 === 0) { amount += cfg.checkinStreakBonus; note += '＋連續 7 天加碼'; }
+    grantExtra(user, amount, 'checkin', note);
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, amount, streak: r.checkinStreak, user: publicUser(user), rewards: rewardsState(user) });
+  }
+  if (route === '/api/rewards/claim-daily-chat') {
+    const user = needUser(); if (!user) return;
+    const r = ensureRewards(user);
+    const today = taipeiDateKey();
+    const cfg = db.settings.rewards;
+    if (r.dailyChat.date !== today || r.dailyChat.count < cfg.dailyChatTarget) {
+      return sendJson(res, 400, { ok: false, error: '今天還沒完成 ' + cfg.dailyChatTarget + ' 則 AI 對話。' });
+    }
+    if (r.dailyChat.claimed) return sendJson(res, 400, { ok: false, error: '今天的每日任務獎勵已經領過了。' });
+    r.dailyChat.claimed = true;
+    grantExtra(user, cfg.dailyChatReward, 'daily_task', '每日任務：完成 ' + cfg.dailyChatTarget + ' 則 AI 對話');
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, amount: cfg.dailyChatReward, user: publicUser(user), rewards: rewardsState(user) });
+  }
+  if (route === '/api/rewards/claim-newcomer') {
+    const user = needUser(); if (!user) return;
+    const r = ensureRewards(user);
+    const cfg = db.settings.rewards;
+    const task = String(body.task || '');
+    if (!['firstChat', 'profile', 'copyCode'].includes(task)) return sendJson(res, 400, { ok: false, error: '未知的任務。' });
+    if (r.newcomer[task]) return sendJson(res, 400, { ok: false, error: '這個新手任務已經領過了。' });
+    let amount, note;
+    if (task === 'firstChat') {
+      if (user.successfulChats < 1) return sendJson(res, 400, { ok: false, error: '先跟你的 AI 聊一次天，完成後就能領。' });
+      amount = cfg.newcomerFirstChat; note = '新手任務：第一次 AI 對話';
+    } else if (task === 'profile') {
+      // optionally update nickname / AI name while confirming
+      const nickname = body.nickname !== undefined ? String(body.nickname).trim() : user.nickname;
+      const aiName = body.aiName !== undefined ? String(body.aiName).trim() : user.aiName;
+      if (nickname.length < 1 || nickname.length > 30) return sendJson(res, 400, { ok: false, error: '暱稱需為 1–30 個字。' });
+      if (aiName.length < 1 || aiName.length > 30) return sendJson(res, 400, { ok: false, error: 'AI 名稱需為 1–30 個字。' });
+      if (db.users.some(u => u.id !== user.id && u.nickname.toLowerCase() === nickname.toLowerCase())) {
+        return sendJson(res, 400, { ok: false, error: '這個暱稱已經有人用了，請換一個。' });
+      }
+      user.nickname = nickname; user.aiName = aiName;
+      amount = cfg.newcomerProfile; note = '新手任務：確認暱稱與 AI 名稱';
+    } else {
+      amount = cfg.newcomerCopyCode; note = '新手任務：複製分享代碼';
+    }
+    r.newcomer[task] = true;
+    grantExtra(user, amount, 'newcomer_task', note);
+    saveDbNow();
+    return sendJson(res, 200, { ok: true, amount, user: publicUser(user), rewards: rewardsState(user) });
   }
 
   /* ----- subscription ----- */
@@ -668,6 +805,11 @@ async function handleApi(req, res, url) {
     if (Number.isFinite(Number(s.referralCap))) db.settings.referralCap = Number(s.referralCap);
     if (typeof s.officialCode === 'string' && s.officialCode.trim()) db.settings.officialCode = s.officialCode.trim().toUpperCase();
     if (Number.isFinite(Number(s.officialCodeLimit))) db.settings.officialCodeLimit = Number(s.officialCodeLimit);
+    if (s.rewards) for (const k of Object.keys(defaultSettings().rewards)) {
+      const v = Number(s.rewards[k]);
+      if (Number.isFinite(v) && v >= 0) db.settings.rewards[k] = Math.floor(v);
+    }
+    if (db.settings.rewards.dailyChatTarget < 1) db.settings.rewards.dailyChatTarget = 1;
     adminLog('pricing', '更新定價／點數／邀請設定');
     saveDbNow();
     return sendJson(res, 200, { ok: true, settings: db.settings });
